@@ -33,6 +33,7 @@ const Verification = lazy(() => import("./pages/Verification"));
 const TransactionHistory = lazy(() => import("./pages/TransactionHistory"));
 const WithdrawalRequest = lazy(() => import("./pages/WithdrawalRequest"));
 const WalletOverview = lazy(() => import("./pages/WalletOverview"));
+const Schemes = lazy(() => import("./pages/Schemes"));
 
 const queryClient = new QueryClient();
 const THEME_KEY = "agro-theme";
@@ -74,6 +75,7 @@ const App = () => {
           <Route path="/recommendations" element={<Suspense fallback={<div className="p-8 text-center">Loading...</div>}><Recommendations /></Suspense>} />
           <Route path="/agro-news-live" element={<Suspense fallback={<div className="p-8 text-center">Loading...</div>}><AgroNewsLive /></Suspense>} />
           <Route path="/live-prices" element={<Suspense fallback={<div className="p-8 text-center">Loading...</div>}><LivePrices /></Suspense>} />
+          <Route path="/schemes" element={<Suspense fallback={<div className="p-8 text-center">Loading...</div>}><Schemes /></Suspense>} />
           <Route path="/weather-forecast" element={<Suspense fallback={<div className="p-8 text-center">Loading...</div>}><WeatherForecast /></Suspense>} />
           <Route path="/loyalty" element={<Suspense fallback={<div className="p-8 text-center">Loading...</div>}><LoyaltyProgram /></Suspense>} />
           <Route path="/loyalty/tier/:tier" element={<Suspense fallback={<div className="p-8 text-center">Loading...</div>}><LoyaltyTierPage /></Suspense>} />

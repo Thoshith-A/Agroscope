@@ -6,6 +6,9 @@
     "module": "ESNext",
     "moduleResolution": "bundler",
     "types": ["node"],
+    "jsx": "react-jsx",
+    "allowSyntheticDefaultImports": true,
+    "esModuleInterop": true,
     "skipLibCheck": true,
     "noEmit": true,
     "strict": true,
@@ -17,7 +20,11 @@
   "include": [
     "src/types/scheme.ts",
     "src/lib/eligibility.ts",
+    "src/lib/schemeFilters.ts",
+    "src/lib/schemeFormat.ts",
     "src/data/schemes.ts",
+    "src/components/schemes/**/*.tsx",
+    "src/pages/Schemes.tsx",
     "tests/**/*.ts"
   ]
 }

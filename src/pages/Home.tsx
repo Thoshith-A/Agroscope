@@ -2,7 +2,7 @@ import React, { useState, useEffect, useRef } from "react";
 import { useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Leaf, Sparkles, TrendingUp, Shield, Upload, BarChart3, Flame, Package, Newspaper, ChevronDown, CloudRain, Phone, Sun, Moon, FolderPlus, DollarSign, Menu, ArrowRight } from "lucide-react";
+import { Leaf, Sparkles, TrendingUp, Upload, BarChart3, Flame, Package, Newspaper, ChevronDown, CloudRain, Phone, Sun, Moon, FolderPlus, DollarSign, Menu, ArrowRight, Snowflake, Satellite, Wallet, Handshake, Scale, Gift, Landmark } from "lucide-react";
 
 /** WhatsApp Support hotline — same as whatsapp sandbox: opens customer care chat with pre-filled message. */
 const SUPPORT_WHATSAPP_URL = "https://wa.me/918617888597?text=" + encodeURIComponent("Hi, I need support from customer care.");
@@ -228,6 +228,15 @@ const Home = () => {
               <Phone className="h-4 w-4" />
               Support
             </Button>
+            <Button
+              variant="outline"
+              className="border-2 gap-2"
+              onClick={() => navigate("/schemes")}
+              type="button"
+            >
+              <Landmark className="h-4 w-4" />
+              Schemes
+            </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
                 <Button
@@ -324,6 +333,9 @@ const Home = () => {
             <SheetContent side="right" className="w-[min(100vw-2rem,320px)] flex flex-col gap-4 pt-8 safe-area-inset-top">
               <Button variant="outline" className="justify-start gap-2 border-2 min-h-[48px]" onClick={() => { window.open(SUPPORT_WHATSAPP_URL, "_blank"); }}>
                 <Phone className="h-4 w-4" /> Support
+              </Button>
+              <Button variant="outline" className="justify-start gap-2 border-2 min-h-[48px]" onClick={() => navigate("/schemes")}>
+                <Landmark className="h-4 w-4" /> Schemes
               </Button>
               <DropdownMenu>
                 <DropdownMenuTrigger asChild>
@@ -514,14 +526,14 @@ const Home = () => {
             <div className="agro-carousel-track gap-4 sm:gap-6 py-4">
               {[
                 { icon: <Sparkles className="w-7 h-7 text-primary" />, title: "AI Price Negotiation", desc: "Real-time AI negotiation for crop residue." },
-                { icon: <TrendingUp className="w-7 h-7 text-secondary" />, title: "30-Day Forecast", desc: "Supply and demand prediction over 30 days." },
-                { icon: <Shield className="w-7 h-7 text-accent" />, title: "Cold Storage Hubs", desc: "Access to cold storage locations across supported cities." },
-                { icon: <Leaf className="w-7 h-7 text-primary" />, title: "Satellite Crop Detection", desc: "Satellite-based area and biomass estimation." },
-                { icon: <Flame className="w-7 h-7 text-secondary" />, title: "AgroCredits & Dual Wallet", desc: "Earn/spend AgroCredits and manage farmer/startup wallets." },
-                { icon: <Package className="w-7 h-7 text-accent" />, title: "AI Matchmaking", desc: "Intelligently match buyers and suppliers." },
-                { icon: <BarChart3 className="w-7 h-7 text-primary" />, title: "Smart Weight Estimator", desc: "AI-assisted weight estimation from a single photo." },
-                { icon: <Newspaper className="w-7 h-7 text-secondary" />, title: "Agri News Live", desc: "Near real-time agricultural news and signals." },
-                { icon: <DollarSign className="w-7 h-7 text-accent" />, title: "Loyalty & Rewards", desc: "Loyalty program and rewards mechanics." },
+                { icon: <TrendingUp className="w-7 h-7 text-accent" />, title: "30-Day Forecast", desc: "Supply and demand prediction over 30 days." },
+                { icon: <Snowflake className="w-7 h-7 text-primary" />, title: "Cold Storage Hubs", desc: "Access to cold storage locations across supported cities." },
+                { icon: <Satellite className="w-7 h-7 text-accent" />, title: "Satellite Crop Detection", desc: "Satellite-based area and biomass estimation." },
+                { icon: <Wallet className="w-7 h-7 text-primary" />, title: "AgroCredits & Dual Wallet", desc: "Earn/spend AgroCredits and manage farmer/startup wallets." },
+                { icon: <Handshake className="w-7 h-7 text-accent" />, title: "AI Matchmaking", desc: "Intelligently match buyers and suppliers." },
+                { icon: <Scale className="w-7 h-7 text-primary" />, title: "Smart Weight Estimator", desc: "AI-assisted weight estimation from a single photo." },
+                { icon: <Newspaper className="w-7 h-7 text-accent" />, title: "Agri News Live", desc: "Near real-time agricultural news and signals." },
+                { icon: <Gift className="w-7 h-7 text-primary" />, title: "Loyalty & Rewards", desc: "Loyalty program and rewards mechanics." },
               ].map((feature, index) => (
                 <motion.div
                   key={`${feature.title}-${index}`}

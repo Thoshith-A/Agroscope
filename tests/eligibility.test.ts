@@ -131,6 +131,14 @@ it("caps a state-gate failure at 45 and forces not-eligible", () => {
   assert.ok(result.missing.some((m) => m.includes("Punjab")));
 });
 
+it("disqualifies a farmer category the scheme does not cover", () => {
+  const marginalOnly: Scheme = { ...FULL_SCHEME, farmerCategories: ["marginal"] };
+  const result = scoreScheme({ ...BASE_PROFILE, farmerCategory: "large" }, marginalOnly);
+  assert.equal(result.status, "not-eligible");
+  assert.ok(result.score <= 45, `expected <=45, got ${result.score}`);
+  assert.ok(result.missing.some((m) => m.includes("marginal")));
+});
+
 it("rates a crop mismatch as possible, not eligible", () => {
   const result = scoreScheme({ ...BASE_PROFILE, crop: "cotton" }, FULL_SCHEME);
   assert.equal(result.score, 79);

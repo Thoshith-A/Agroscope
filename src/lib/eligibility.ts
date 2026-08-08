@@ -1,12 +1,15 @@
 /**
  * Government-scheme eligibility engine. Pure functions only — no React, no I/O.
  *
- * Land size and state are HARD GATES rather than merely weighted criteria: a
- * plain weighted sum scores a 0.5-acre farmer at ~79% against a 5-acre-minimum
- * scheme, which would render as "possible" when they are flatly ineligible. A
- * failed gate forces status "not-eligible" and caps the displayed score at 45,
- * while passing criteria still populate matched[] so the "why didn't I qualify"
- * card stays informative.
+ * Land size, state and farmer category are HARD GATES rather than merely
+ * weighted criteria: a plain weighted sum scores a 0.5-acre farmer at ~79%
+ * against a 5-acre-minimum scheme, which would render as "possible" when they
+ * are flatly ineligible. A failed gate forces status "not-eligible" and caps the
+ * displayed score at 45, while passing criteria still populate matched[] so the
+ * "why didn't I qualify" card stays informative.
+ *
+ * Crop, irrigation and the asset flags are weighted, not gating — those vary by
+ * district notification and are worth surfacing as "possible".
  */
 import { SCHEMES } from "@/data/schemes";
 import type {
@@ -127,7 +130,10 @@ export function scoreScheme(profile: FarmerProfile, scheme: Scheme): MatchResult
     }
   }
 
-  // --- Farmer category ---
+  // --- Gate 3: farmer category ---
+  // A scheme that names its holding classes is stating a statutory limit, so a
+  // mismatch disqualifies. Without this it is only 2 of ~11 weight, and a
+  // marginal-farmers-only scheme scored 82% for a large farmer.
   totalWeight += WEIGHT.category;
   if (scheme.farmerCategories === "any") {
     matchedWeight += WEIGHT.category;
@@ -136,6 +142,7 @@ export function scoreScheme(profile: FarmerProfile, scheme: Scheme): MatchResult
     matchedWeight += WEIGHT.category;
     matched.push(`✓ ${titleCase(profile.farmerCategory)} farmer category is eligible`);
   } else {
+    gateFailed = true;
     missing.push(
       `✗ For ${scheme.farmerCategories.join(", ")} farmers — your holding is ${profile.farmerCategory}`
     );
