@@ -10,7 +10,13 @@ import { useEffect, useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { ArrowLeft, Info, Landmark, Leaf, SlidersHorizontal } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Sheet, SheetContent, SheetTrigger } from "@/components/ui/sheet";
+import {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetTitle,
+  SheetTrigger,
+} from "@/components/ui/sheet";
 import SchemeCard from "@/components/schemes/SchemeCard";
 import SchemeFilterPanel from "@/components/schemes/SchemeFilterPanel";
 import SchemeSummaryStrip from "@/components/schemes/SchemeSummaryStrip";
@@ -57,7 +63,10 @@ export default function Schemes() {
       categories: [],
       eligibleOnly: false,
     }).filter((entry): entry is ScoredScheme => entry.match !== null);
-    return summarizeMatches(scored);
+    return summarizeMatches(scored, {
+      stateSpecified: filters.state !== "all",
+      cropSpecified: filters.crop !== "any",
+    });
   }, [schemes, filters, profileActive]);
 
   return (
@@ -96,7 +105,12 @@ export default function Schemes() {
               side="right"
               className="w-[min(100vw-2rem,360px)] overflow-y-auto safe-area-inset-top"
             >
-              <h2 className="mb-6 mt-2 text-lg">Filter schemes</h2>
+              {/* Radix requires a title and description inside the dialog for
+                  screen readers; without them it logs an accessibility error. */}
+              <SheetTitle className="mt-2 text-lg">Filter schemes</SheetTitle>
+              <SheetDescription className="mb-6">
+                Set your land size and profile to score each scheme against your farm.
+              </SheetDescription>
               <SchemeFilterPanel
                 filters={filters}
                 onChange={setFilters}

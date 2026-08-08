@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import {
   fetchSchemesFromApi,
+  getBenefitCadence,
   getFarmerCategory,
   getSchemes,
   scoreScheme,
@@ -211,19 +212,78 @@ it("counts each status and totals only eligible benefits", () => {
   assert.equal(summary.eligible, 2);
   assert.equal(summary.possible, 1);
   assert.equal(summary.notEligible, 1);
-  assert.equal(summary.indicativeTotalINR, 51000);
+  // Both eligible rows are income-support, so both land in the annual bucket.
+  assert.equal(summary.annualINR, 51000);
+  assert.equal(summary.oneTimeINR, 0);
+});
+
+it("splits annual support from one-time capital assistance", () => {
+  const annual: Scheme = { ...OPEN_SCHEME, id: "annual", category: "income-support", benefitValueINR: 6000 };
+  const capital: Scheme = { ...OPEN_SCHEME, id: "capital", category: "machinery", benefitValueINR: 800000 };
+  const summary = summarizeMatches([
+    { scheme: annual, match: PASS },
+    { scheme: capital, match: PASS },
+  ]);
+  assert.equal(summary.annualINR, 6000);
+  assert.equal(summary.oneTimeINR, 800000);
+});
+
+it("classifies benefit cadence by category", () => {
+  assert.equal(getBenefitCadence({ ...OPEN_SCHEME, category: "insurance" }), "annual");
+  assert.equal(getBenefitCadence({ ...OPEN_SCHEME, category: "credit" }), "annual");
+  assert.equal(getBenefitCadence({ ...OPEN_SCHEME, category: "solar" }), "one-time");
+  assert.equal(getBenefitCadence({ ...OPEN_SCHEME, category: "livestock" }), "one-time");
+});
+
+it("leaves state and crop-specific schemes out of the total until the profile narrows", () => {
+  const stateScheme: Scheme = {
+    ...OPEN_SCHEME,
+    id: "state-one",
+    authority: "state",
+    states: ["Telangana"],
+    benefitValueINR: 12000,
+  };
+  const cropScheme: Scheme = {
+    ...OPEN_SCHEME,
+    id: "crop-one",
+    crops: ["sugarcane"],
+    benefitValueINR: 14000,
+  };
+  const central: Scheme = { ...OPEN_SCHEME, id: "central-one", benefitValueINR: 6000 };
+  const entries: ScoredScheme[] = [
+    { scheme: stateScheme, match: PASS },
+    { scheme: cropScheme, match: PASS },
+    { scheme: central, match: PASS },
+  ];
+
+  const vague = summarizeMatches(entries);
+  assert.equal(vague.eligible, 3, "they still count as eligible");
+  assert.equal(vague.annualINR, 6000, "but their value is excluded from the total");
+  assert.equal(vague.excludedVagueSchemes, 2);
+
+  const specific = summarizeMatches(entries, { stateSpecified: true, cropSpecified: true });
+  assert.equal(specific.annualINR, 32000);
+  assert.equal(specific.excludedVagueSchemes, 0);
 });
 
 it("treats a missing benefitValueINR as zero", () => {
   const noValue: Scheme = { ...OPEN_SCHEME, id: "e", benefitValueINR: undefined };
   const summary = summarizeMatches([{ scheme: noValue, match: PASS }]);
   assert.equal(summary.eligible, 1);
-  assert.equal(summary.indicativeTotalINR, 0);
+  assert.equal(summary.annualINR, 0);
+  assert.equal(summary.oneTimeINR, 0);
 });
 
 it("returns zeroes for an empty list", () => {
   const summary = summarizeMatches([]);
-  assert.deepEqual(summary, { eligible: 0, possible: 0, notEligible: 0, indicativeTotalINR: 0 });
+  assert.deepEqual(summary, {
+    eligible: 0,
+    possible: 0,
+    notEligible: 0,
+    annualINR: 0,
+    oneTimeINR: 0,
+    excludedVagueSchemes: 0,
+  });
 });
 
 // --- adapter ----------------------------------------------------------------

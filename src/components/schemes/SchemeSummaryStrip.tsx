@@ -55,14 +55,25 @@ export default function SchemeSummaryStrip({ summary, landLabel }: SchemeSummary
         >
           <Wallet className="h-[18px] w-[18px]" />
         </span>
-        <div>
-          <p className="mark text-muted-foreground">Estimated total value</p>
+        <div className="min-w-0">
+          <p className="mark text-muted-foreground">Estimated value</p>
           <p className="tabular mt-0.5 text-2xl font-semibold leading-none text-primary">
-            {formatINR(summary.indicativeTotalINR)}
+            {formatINR(summary.annualINR)}
+            <span className="text-sm font-normal text-muted-foreground">/year</span>
           </p>
           <p className="mt-1 text-xs text-muted-foreground">
-            Indicative only · across eligible schemes
+            plus <span className="tabular">{formatINR(summary.oneTimeINR)}</span> one-time capital
+            support
           </p>
+          <p className="mt-1 text-xs text-muted-foreground">
+            Ceiling across all matches — not an amount you will receive.
+          </p>
+          {summary.excludedVagueSchemes > 0 && (
+            <p className="mt-1.5 text-xs text-amber-800 dark:text-amber-300">
+              Set your state and crop to include {summary.excludedVagueSchemes} more scheme
+              {summary.excludedVagueSchemes === 1 ? "" : "s"} in this total.
+            </p>
+          )}
         </div>
       </div>
     </section>

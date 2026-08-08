@@ -212,31 +212,90 @@ export function scoreScheme(profile: FarmerProfile, scheme: Scheme): MatchResult
   return { score, status, matched, missing };
 }
 
+/**
+ * Whether a scheme's value recurs every year or lands once.
+ *
+ * Derived from category rather than stored per scheme so the dataset stays
+ * editable without a second field to keep in sync. Income, insurance, credit
+ * (interest saved) and input support recur; anything that buys an asset does
+ * not. A handful of entries sit awkwardly — PMEGP margin money is one-time
+ * inside a recurring category — but the split exists to stop a single
+ * implausible figure being presented, not to be an accounting ledger.
+ */
+export function getBenefitCadence(scheme: Scheme): "annual" | "one-time" {
+  switch (scheme.category) {
+    case "income-support":
+    case "insurance":
+    case "credit":
+    case "seed":
+    case "fertilizer":
+    case "organic":
+      return "annual";
+    default:
+      return "one-time";
+  }
+}
+
 export type MatchSummary = {
   eligible: number;
   possible: number;
   notEligible: number;
-  /** Sum of benefitValueINR across ELIGIBLE schemes only. Indicative, not owed. */
-  indicativeTotalINR: number;
+  /** Recurring value per year across eligible schemes. Indicative, not owed. */
+  annualINR: number;
+  /** One-off capital assistance across eligible schemes. Indicative, not owed. */
+  oneTimeINR: number;
+  /**
+   * Eligible schemes kept OUT of the totals because the profile is too vague to
+   * claim them. A farmer lives in one state and grows a couple of crops, so
+   * summing every state's scheme and every crop's scheme at once would be
+   * nonsense. The UI turns this into a prompt to narrow the profile.
+   */
+  excludedVagueSchemes: number;
+};
+
+type SummarizeOptions = {
+  /** True once the farmer has chosen a state, which lets state schemes count. */
+  stateSpecified: boolean;
+  /** True once a crop is chosen, which lets crop-specific schemes count. */
+  cropSpecified: boolean;
 };
 
 /**
  * Aggregate scored schemes for the summary strip.
  *
- * Only "eligible" rows contribute to the total. Including "possible" rows would
- * inflate the headline figure with schemes the farmer may well not qualify for.
+ * Only "eligible" rows contribute value — including "possible" rows would
+ * inflate the headline with schemes the farmer may well not qualify for. Totals
+ * are split by cadence because summing a ₹6,000/year transfer with an ₹8 lakh
+ * capital subsidy produces a number that is technically a sum and practically a
+ * lie.
  */
-export function summarizeMatches(entries: ScoredScheme[]): MatchSummary {
+export function summarizeMatches(
+  entries: ScoredScheme[],
+  options: SummarizeOptions = { stateSpecified: false, cropSpecified: false }
+): MatchSummary {
   const summary: MatchSummary = {
     eligible: 0,
     possible: 0,
     notEligible: 0,
-    indicativeTotalINR: 0,
+    annualINR: 0,
+    oneTimeINR: 0,
+    excludedVagueSchemes: 0,
   };
   for (const { scheme, match } of entries) {
     if (match.status === "eligible") {
       summary.eligible += 1;
-      summary.indicativeTotalINR += scheme.benefitValueINR ?? 0;
+      const needsState = scheme.authority === "state" && !options.stateSpecified;
+      const needsCrop = scheme.crops !== "any" && !options.cropSpecified;
+      if (needsState || needsCrop) {
+        summary.excludedVagueSchemes += 1;
+        continue;
+      }
+      const value = scheme.benefitValueINR ?? 0;
+      if (getBenefitCadence(scheme) === "annual") {
+        summary.annualINR += value;
+      } else {
+        summary.oneTimeINR += value;
+      }
     } else if (match.status === "possible") {
       summary.possible += 1;
     } else {
