@@ -39,20 +39,24 @@ for (const file of files) {
   const name = relative(TEST_DIR, file);
   const outfile = join(outDir, name.replace(/[\\/]/g, "_").replace(/\.ts$/, ".mjs"));
   console.log(`\n${name}`);
-  await build({
-    entryPoints: [file],
-    bundle: true,
-    format: "esm",
-    platform: "node",
-    outfile,
-    alias: { "@": join(ROOT, "src") },
-    logLevel: "error",
-  });
+  // The build is inside the try on purpose: an unresolved import is a test
+  // failure, not a runner crash. Left outside, it aborts the whole run and
+  // skips every remaining file.
   try {
+    await build({
+      entryPoints: [file],
+      bundle: true,
+      format: "esm",
+      platform: "node",
+      outfile,
+      alias: { "@": join(ROOT, "src") },
+      logLevel: "silent",
+    });
     await import(pathToFileURL(outfile).href);
   } catch (err) {
     failed += 1;
-    console.error(`  ${err instanceof Error ? err.message : String(err)}`);
+    const message = err instanceof Error ? err.message : String(err);
+    console.error(`  FAILED\n${message.replace(/^/gm, "    ")}`);
   }
 }
 
