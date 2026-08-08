@@ -73,14 +73,16 @@ export default function AgroGuideButton() {
         </button>
       )}
 
-      {isOpen && (
-        <AgroGuideChat
-          isOpen={isOpen}
-          onClose={handleClose}
-          proactiveMessage={proactiveMessage}
-          onProactiveShown={() => setProactiveMessage(undefined)}
-        />
-      )}
+      {/* Always mounted — never conditionally rendered. Unmounting would tear down
+          the Autopilot runner, its mic, and the screens' action registrations, so
+          closing the panel used to silently kill Autopilot mid-task. The panel
+          hides itself when closed and shows a floating status pill instead. */}
+      <AgroGuideChat
+        isOpen={isOpen}
+        onClose={handleClose}
+        proactiveMessage={proactiveMessage}
+        onProactiveShown={() => setProactiveMessage(undefined)}
+      />
     </>
   );
 }

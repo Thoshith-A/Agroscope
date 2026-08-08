@@ -65,6 +65,16 @@ function getNearestHub(lat: number, lng: number): string {
 interface Props {
   onApply: (result: SatelliteResult) => void
   onClose: () => void
+  /**
+   * Copy overrides. The modal is opened from two different contexts:
+   * the listing forms (/input, /startup-input), where it fills form
+   * fields, and /live-prices, where it only sets the pricing location.
+   * Saying "Apply to Form" on the prices page names an action that does
+   * not exist there. Defaults preserve the original form wording.
+   */
+  subtitle?: string
+  applyLabel?: string
+  applyHint?: string
 }
 
 // ── Mapping helpers ──────────────────────────
@@ -127,7 +137,10 @@ async function reverseGeocode(
 // ── Component ────────────────────────────────
 export default function SatelliteDetectModal({
   onApply,
-  onClose
+  onClose,
+  subtitle = 'Click map → Analyze → Apply to form',
+  applyLabel = '✅ Apply to Form',
+  applyHint
 }: Props) {
   const mapDivRef = useRef<HTMLDivElement>(null)
   const leafletRef = useRef<L.Map | null>(null)
@@ -405,7 +418,7 @@ export default function SatelliteDetectModal({
                 Satellite Crop Monitor
               </h2>
               <p className="text-xs text-gray-500">
-                Click map → Analyze → Apply to form
+                {subtitle}
               </p>
             </div>
           </div>
@@ -614,10 +627,11 @@ export default function SatelliteDetectModal({
                   onClick={handleApply}
                   className="w-full py-3 bg-green-600 hover:bg-green-500 text-white font-bold rounded-xl text-sm transition-all active:scale-95 flex items-center justify-center gap-2"
                 >
-                  ✅ Apply to Form
+                  {applyLabel}
                 </button>
                 <p className="text-xs text-gray-600 text-center mt-2">
-                  Fills Location, Nearest cold storage hub{result && mapped ? ', Grade &amp; Moisture' : ''}
+                  {applyHint ??
+                    `Fills Location, Nearest cold storage hub${result && mapped ? ', Grade & Moisture' : ''}`}
                 </p>
               </div>
             )}

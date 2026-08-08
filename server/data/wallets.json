@@ -3,13 +3,73 @@
     "userId": "f1@gmail.com",
     "userEmail": "f1@gmail.com",
     "role": "farmer",
-    "agroCredits": 57373,
+    "agroCredits": 58348,
     "agroCoins": 0,
-    "pendingCredits": 373,
-    "totalEarned": 57373,
+    "pendingCredits": 348,
+    "totalEarned": 58348,
     "transferredInCoins": 6,
     "transferredOutCoins": 28,
     "transactions": [
+      {
+        "id": "1786179620530_zqnmr",
+        "type": "CREDIT_EARN",
+        "amount": 50,
+        "description": "Supply forecast viewed",
+        "source": "FORECAST_VIEW",
+        "agroCreditsAfter": 58348,
+        "agroCoinsAfter": 36,
+        "timestamp": "2026-08-08T09:00:20.531Z"
+      },
+      {
+        "id": "1786177737262_coin_xwulk",
+        "type": "COIN_CONVERT",
+        "amount": 1,
+        "description": "🪙 1 Agro Coin earned! (1000 credits converted)",
+        "source": "auto_conversion",
+        "agroCreditsAfter": 58298,
+        "agroCoinsAfter": 36,
+        "timestamp": "2026-08-08T08:28:57.262Z"
+      },
+      {
+        "id": "1786177737262_5gvtb",
+        "type": "CREDIT_EARN",
+        "amount": 425,
+        "description": "Listed Paddy Husk — 5 tons",
+        "source": "LIST_WASTE",
+        "agroCreditsAfter": 58298,
+        "agroCoinsAfter": 36,
+        "timestamp": "2026-08-08T08:28:57.262Z"
+      },
+      {
+        "id": "1786176114731_qq7v5",
+        "type": "CREDIT_EARN",
+        "amount": 50,
+        "description": "Supply forecast viewed",
+        "source": "FORECAST_VIEW",
+        "agroCreditsAfter": 57873,
+        "agroCoinsAfter": 35,
+        "timestamp": "2026-08-08T08:01:54.731Z"
+      },
+      {
+        "id": "1786169503345_4nxxv",
+        "type": "CREDIT_EARN",
+        "amount": 425,
+        "description": "Listed Paddy Husk — 5 tons",
+        "source": "LIST_WASTE",
+        "agroCreditsAfter": 57823,
+        "agroCoinsAfter": 35,
+        "timestamp": "2026-08-08T06:11:43.345Z"
+      },
+      {
+        "id": "1786169031676_svudz",
+        "type": "CREDIT_EARN",
+        "amount": 25,
+        "description": "Daily login bonus",
+        "source": "DAILY_LOGIN",
+        "agroCreditsAfter": 57398,
+        "agroCoinsAfter": 35,
+        "timestamp": "2026-08-08T06:03:51.676Z"
+      },
       {
         "id": "1786166161723_1akrt",
         "type": "CREDIT_EARN",
@@ -449,81 +509,31 @@
         "agroCreditsAfter": 51860,
         "agroCoinsAfter": 29,
         "timestamp": "2026-03-07T20:44:04.877Z"
-      },
-      {
-        "id": "1772916205059_wiuh1",
-        "type": "CREDIT_EARN",
-        "amount": 25,
-        "description": "Daily login bonus",
-        "source": "DAILY_LOGIN",
-        "agroCreditsAfter": 51810,
-        "agroCoinsAfter": 29,
-        "timestamp": "2026-03-07T20:43:25.059Z"
-      },
-      {
-        "id": "1772913147052_8x1oz",
-        "type": "CREDIT_EARN",
-        "amount": 25,
-        "description": "Daily login bonus",
-        "source": "DAILY_LOGIN",
-        "agroCreditsAfter": 51785,
-        "agroCoinsAfter": 29,
-        "timestamp": "2026-03-07T19:52:27.052Z"
-      },
-      {
-        "id": "1772911732547_r81b6",
-        "type": "CREDIT_EARN",
-        "amount": 425,
-        "description": "Listed Paddy Husk — 5 tons",
-        "source": "LIST_WASTE",
-        "agroCreditsAfter": 51760,
-        "agroCoinsAfter": 29,
-        "timestamp": "2026-03-07T19:28:52.547Z"
-      },
-      {
-        "id": "1772911709964_hw825",
-        "type": "CREDIT_EARN",
-        "amount": 50,
-        "description": "Satellite crop scan completed",
-        "source": "SATELLITE_SCAN",
-        "agroCreditsAfter": 51335,
-        "agroCoinsAfter": 29,
-        "timestamp": "2026-03-07T19:28:29.964Z"
-      },
-      {
-        "id": "1772911672110_n3dx7",
-        "type": "CREDIT_EARN",
-        "amount": 50,
-        "description": "AI weight estimation used",
-        "source": "WEIGHT_ESTIMATE",
-        "agroCreditsAfter": 51285,
-        "agroCoinsAfter": 29,
-        "timestamp": "2026-03-07T19:27:52.110Z"
-      },
-      {
-        "id": "1772910737339_p4qet",
-        "type": "CREDIT_EARN",
-        "amount": 50,
-        "description": "Supply forecast viewed",
-        "source": "FORECAST_VIEW",
-        "agroCreditsAfter": 51235,
-        "agroCoinsAfter": 29,
-        "timestamp": "2026-03-07T19:12:17.339Z"
       }
     ],
-    "lastUpdated": "2026-08-08T05:16:01.723Z"
+    "lastUpdated": "2026-08-08T09:00:20.529Z"
   },
   "east@argo_startup": {
     "userId": "east@argo",
     "userEmail": "east@argo",
     "role": "startup",
-    "agroCredits": 275,
+    "agroCredits": 325,
     "agroCoins": 0,
-    "pendingCredits": 275,
-    "totalEarned": 275,
+    "pendingCredits": 325,
+    "totalEarned": 325,
     "transferredInCoins": 28,
     "transferredOutCoins": 6,
     "transactions": [
+      {
+        "id": "1786173340267_7oj46",
+        "type": "CREDIT_EARN",
+        "amount": 50,
+        "description": "Supply forecast viewed",
+        "source": "FORECAST_VIEW",
+        "agroCreditsAfter": 325,
+        "agroCoinsAfter": 22,
+        "timestamp": "2026-08-08T07:15:40.268Z"
+      },
       {
         "id": "1773695068511_axm79",
         "type": "CREDIT_EARN",
@@ -765,7 +775,7 @@
         }
       }
     ],
-    "lastUpdated": "2026-03-16T21:04:28.511Z"
+    "lastUpdated": "2026-08-08T07:15:40.267Z"
   },
   "admin@gmail.com_farmer": {
     "userId": "admin@gmail.com",

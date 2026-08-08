@@ -11,20 +11,25 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import dotenv from 'dotenv';
 import { getDensityKgM3, WASTE_TYPE_ID_TO_LABEL } from '../data/wasteDensities.js';
+import { geminiGenerateJson, imagePart, textPart, hasGeminiKey } from './geminiClient.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 dotenv.config({ path: path.join(__dirname, '..', '.env') });
 dotenv.config({ path: path.join(__dirname, '..', '..', '.env') });
 
 const VISION_ENDPOINT = 'https://vision.googleapis.com/v1/images:annotate';
-const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const GOOGLE_CLOUD_SCOPE = ['https://www.googleapis.com/auth/cloud-platform'];
 const MAX_IMAGE_SIZE_BYTES = (process.env.VISION_MAX_IMAGE_SIZE_MB || 10) * 1024 * 1024;
 const CARBON_FACTOR_KG_PER_TONNE = 1.5;
 const CERTIFICATION_STANDARD = 'AgroScope Visual Estimate v1';
-const GEMINI_MODEL_PRIMARY = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
-// Fallback models to try (Google Cloud keys may have access to different models)
-const GEMINI_MODEL_FALLBACKS = ['gemini-2.5-flash', 'gemini-2.0-flash', 'gemini-1.5-flash', 'gemini-1.5-pro'];
+
+/**
+ * Number of independent Gemini passes to run per image. Their median is used.
+ * Single-shot visual weight estimation is very high variance (observed ~100x
+ * spread on one photo); a 3-sample median plus a structured schema brings that
+ * down to well under 2x. Samples run in parallel, so latency is ~1 call.
+ */
+const WEIGHT_SAMPLES = Math.min(5, Math.max(1, Number(process.env.GEMINI_WEIGHT_SAMPLES) || 3));
 
 const ANCHOR_WIDTH_CM = {
   hand: 9.0,
@@ -34,7 +39,6 @@ const ANCHOR_WIDTH_CM = {
 };
 
 const HANDHELD_WEIGHT_CAP_KG = 2.0;
-const HANDHELD_SANITY_CAP_KG = 0.5;
 
 // Lazy-load sharp so server starts even if optional sharp is missing (e.g. on Render)
 let _sharp; // undefined = not loaded, null = failed, object = loaded
@@ -138,9 +142,9 @@ function calculateWeightHandheld(handWidthPx, pileWidthPx, pileHeightPx, imageWi
   const volumeM3 = volumeCm3 / 1_000_000;
   let weightKg = volumeM3 * densityKgM3;
   if (anchorType === 'hand' || anchorType === 'finger') {
-    if (weightKg > HANDHELD_SANITY_CAP_KG) {
-      weightKg = Math.min(weightKg, 0.025);
-    }
+    // Cap at what a hand can physically hold. This used to collapse anything
+    // over 0.5 kg to a flat 0.025 kg — a 20x understatement — rather than
+    // simply clamping to the cap.
     weightKg = Math.min(weightKg, HANDHELD_WEIGHT_CAP_KG);
   }
   return { weightKg, volumeM3, volumeCm3 };
@@ -233,310 +237,338 @@ function getScaleAnchorHint(wasteTypeId) {
   return SCALE_ANCHOR_HINTS[wasteTypeId] || SCALE_ANCHOR_HINTS.DEFAULT;
 }
 
-const GEMINI_SYSTEM_PROMPT = `You are an expert at estimating the weight of agricultural waste from a photo using strict scale-anchored measurement. Context includes wasteTypeLabel, densityKgM3, and scaleAnchorHint — use scaleAnchorHint for the waste type when provided.
-
-CRITICAL RULE: Never estimate total volume without first anchoring scale to the diameter (or size) of visible materials. You must follow these steps in order:
-
-STEP 1 — ESTABLISH SCALE
-Identify individual visible units in the image (e.g. sugarcane stalks, straw strands, hand, shells). State their typical real-world size in centimeters (e.g. sugarcane stalk diameter 2–5 cm, hand width ~9 cm, tabletop elements). If this appears to be an indoor or tabletop 'Live Demo', assume small scales such as a few hundred grams to a couple kilograms max.
-
-STEP 2 — RELATIVE MEASUREMENT
-Using the thickness/size of one unit as a ruler, count or estimate how many units span the pile in width, length, and depth. Report dimensions in centimeters (width_cm, length_cm, depth_cm). If the pile is irregular, estimate an approximate box or cylinder that would contain it. Avoid assuming huge depths for tabletop samples.
-
-STEP 3 — CALCULATE VOLUME
-Convert dimensions to meters (divide cm by 100). Compute volume in cubic meters using geometry (e.g. box: L×W×H; cylinder: π×r²×h; cone: (1/3)×π×r²×h). You MUST derive volume from the dimensions in Step 2. Do NOT guess or invent a total volume.
-
-STEP 4 — APPLY DENSITY
-Weight (kg) = volume (m³) × density (kg/m³). Use the density provided in Context. Wait! Sanity Check: If this looks like a handful or a small bowl (tabletop demo), cap weight at 0.5kg to 3kg maximum.
-
-STEP 5 — OUTPUT JSON
-Return ONLY a single JSON object, no markdown. Use these exact keys:
-estimatedWeightKg (number), confidencePercent (0–100), weightRangeKg (object with min, max), estimatedVolumeCubicMetres (number), densityUsedKgM3 (number), geometryAssumed (string, e.g. "box" or "cone"), estimationMethod (string, e.g. "scale-anchored to stalk diameter"), reasoning (string: detailed ai_reasoning explaining Steps 1–4, the exact math, and visual anchors used), warningFlags (array of strings), improvementSuggestions (array of strings).
-
-Example reasoning format: "Scale: single stalk ~3 cm. Indoor tabletop demo assumed. Pile spans ~20 stalks width, ~15 length, ~5 depth → 60×45×15 cm = 0.0405 m³. Weight = 0.0405 × 150 = 6.07 kg. (Capped to 2.5kg based on visual sanity check)."`;
-
-function tryParseGeminiJson(text) {
-  if (!text || typeof text !== 'string') return null;
-  let clean = text
-    .replace(/^```(?:json)?\s*/i, '')
-    .replace(/\s*```\s*$/i, '')
-    .replace(/\r\n/g, '\n')
-    .trim();
-  const candidates = [];
-  let i = 0;
-  while (i < clean.length) {
-    const start = clean.indexOf('{', i);
-    if (start < 0) break;
-    let depth = 0;
-    let end = -1;
-    for (let j = start; j < clean.length; j++) {
-      if (clean[j] === '{') depth++;
-      else if (clean[j] === '}') {
-        depth--;
-        if (depth === 0) {
-          end = j + 1;
-          break;
-        }
-      }
-    }
-    if (end > start) {
-      candidates.push(clean.slice(start, end));
-      i = end;
-    } else {
-      i = start + 1;
-    }
-  }
-  const normalizeParsed = (parsed) => {
-    if (!parsed || typeof parsed !== 'object') return null;
-    const rawWeight = parsed.estimatedWeightKg ?? parsed.estimated_weight_kg ?? parsed.weight_kg;
-    const weight = typeof rawWeight === 'string' ? Number(rawWeight.replace(/,/g, '')) : Number(rawWeight);
-    if (!Number.isFinite(weight) || weight < 0) return null;
-    const volume = Number(parsed.estimatedVolumeCubicMetres ?? parsed.calculated_volume_m3 ?? parsed.estimated_volume_m3);
-    const density = Number(parsed.densityUsedKgM3 ?? parsed.density_kg_m3) || 120;
-    const reasoning = String(parsed.reasoning ?? parsed.ai_reasoning ?? '');
-    return {
-      estimatedWeightKg: weight,
-      confidencePercent: Math.min(100, Math.max(0, Number(parsed.confidencePercent ?? parsed.confidence_percent) || 70)),
-      weightRangeKg: parsed.weightRangeKg && typeof parsed.weightRangeKg === 'object'
-        ? { min: Number(parsed.weightRangeKg.min) || weight * 0.6, max: Number(parsed.weightRangeKg.max) || weight * 1.5 }
-        : { min: weight * 0.6, max: weight * 1.5 },
-      estimatedVolumeCubicMetres: Number.isFinite(volume) ? volume : weight / density,
-      densityUsedKgM3: density,
-      geometryAssumed: String(parsed.geometryAssumed ?? parsed.geometry_assumed ?? 'unknown').slice(0, 100),
-      estimationMethod: String(parsed.estimationMethod ?? parsed.estimation_method ?? 'Gemini AI').slice(0, 200),
-      reasoning,
-      warningFlags: Array.isArray(parsed.warningFlags) ? parsed.warningFlags : [],
-      improvementSuggestions: Array.isArray(parsed.improvementSuggestions) ? parsed.improvementSuggestions : [],
-    };
-  };
-
-  const tryParse = (str) => {
-    const fixed = str
-      .replace(/,(\s*[}\]])/g, '$1')
-      .replace(/\/\/[^\n]*/g, '')
-      .replace(/\/\*[\s\S]*?\*\//g, '')
-      .trim();
-    try {
-      const parsed = JSON.parse(fixed);
-      return normalizeParsed(parsed);
-    } catch (_) {
-      try {
-        const parsed = JSON.parse(str.replace(/,(\s*[}\]])/g, '$1').trim());
-        return normalizeParsed(parsed);
-      } catch (__) {
-        return null;
-      }
-    }
-  };
-
-  for (const raw of candidates) {
-    const out = tryParse(raw);
-    if (out) return out;
-  }
-  const extracted = extractWeightFromText(clean);
-  if (extracted) return extracted;
-  const keyVal = extractJsonKeyValues(clean);
-  if (keyVal) return keyVal;
-  return null;
-}
-
-function extractJsonKeyValues(text) {
-  if (!text || typeof text !== 'string') return null;
-  const num = (key) => {
-    const m = text.match(new RegExp(`"${key}"\\s*:\\s*([0-9]+\\.[0-9]*|[0-9]+)`, 'i'));
-    return m ? Number(m[1]) : null;
-  };
-  const weight = num('estimatedWeightKg') ?? num('estimated_weight_kg') ?? num('weight_kg');
-  if (weight == null || !Number.isFinite(weight) || weight < 0) return null;
-  const volume = num('estimatedVolumeCubicMetres') ?? num('calculated_volume_m3') ?? num('estimated_volume_m3');
-  const density = num('densityUsedKgM3') ?? num('density_kg_m3') ?? 120;
-  const conf = num('confidencePercent') ?? num('confidence_percent');
-  return {
-    estimatedWeightKg: weight,
-    confidencePercent: Math.min(100, Math.max(0, conf ?? 70)),
-    weightRangeKg: { min: weight * 0.6, max: weight * 1.5 },
-    estimatedVolumeCubicMetres: Number.isFinite(volume) ? volume : weight / density,
-    densityUsedKgM3: density,
-    geometryAssumed: 'unknown',
-    estimationMethod: 'Gemini AI',
-    reasoning: '',
-    warningFlags: [],
-    improvementSuggestions: [],
-  };
-}
-
-function extractWeightFromText(text) {
-  if (!text || typeof text !== 'string') return null;
-  const weightMatch = text.match(/"estimatedWeightKg"\s*:\s*([0-9]+\.?[0-9]*)/i)
-    || text.match(/"estimated_weight_kg"\s*:\s*([0-9]+\.?[0-9]*)/i)
-    || text.match(/estimatedWeightKg["\s:]+([0-9]+\.?[0-9]*)/i)
-    || text.match(/estimated_weight_kg["\s:]+([0-9]+\.?[0-9]*)/i)
-    || text.match(/"weight_kg"\s*:\s*([0-9]+\.?[0-9]*)/i)
-    || text.match(/weight[_\s]*(?:in)?\s*kg["\s:]+([0-9]+\.?[0-9]*)/i)
-    || text.match(/([0-9]+\.?[0-9]*)\s*kg\s*(?:weight|estimate)/i)
-    || text.match(/(?:weight|estimate)[^\d]*([0-9]+\.?[0-9]*)\s*kg/i)
-    || text.match(/(?:~|approx\.?|approximately)\s*([0-9]+\.?[0-9]*)\s*kg/i)
-    || text.match(/\b([0-9]+\.?[0-9]*)\s*kg\b/i)
-    || text.match(/([0-9]+\.?[0-9]*)\s*tonnes?\b/i);
-  let weight = weightMatch ? Number(weightMatch[1]) : NaN;
-  if (weightMatch && /tonnes?\b/i.test(weightMatch[0])) weight *= 1000;
-  if (!Number.isFinite(weight) || weight < 0 || weight > 1e6) return null;
-  const confMatch = text.match(/"confidencePercent"\s*:\s*([0-9]+\.?[0-9]*)/i)
-    || text.match(/"confidence"\s*:\s*([0-9]+\.?[0-9]*)/i);
-  const confidence = confMatch ? Math.min(100, Math.max(0, Number(confMatch[1]))) : 70;
-  const reasoningMatch = text.match(/"reasoning"\s*:\s*"((?:[^"\\]|\\.)*)"/)
-    || text.match(/"ai_reasoning"\s*:\s*"((?:[^"\\]|\\.)*)"/);
-  const reasoning = reasoningMatch ? reasoningMatch[1].replace(/\\"/g, '"') : '';
-  const densityMatch = text.match(/"densityUsedKgM3"\s*:\s*([0-9]+\.?[0-9]*)/i);
-  const density = densityMatch ? Number(densityMatch[1]) || 120 : 120;
-  const volMatch = text.match(/"estimatedVolumeCubicMetres"\s*:\s*([0-9]+\.?[0-9]*)/i)
-    || text.match(/"calculated_volume_m3"\s*:\s*([0-9]+\.?[0-9]*)/i)
-    || text.match(/"estimatedVolumeCubicMetres"\s*:\s*([0-9]*\.[0-9]+)/i)
-    || text.match(/"calculated_volume_m3"\s*:\s*([0-9]*\.[0-9]+)/i);
-  const volume = volMatch ? Number(volMatch[1]) : weight / density;
-  const geomMatch = text.match(/"geometryAssumed"\s*:\s*"((?:[^"\\]|\\.)*)"/i);
-  const geometry = geomMatch ? geomMatch[1].slice(0, 100) : 'unknown';
-  const methodMatch = text.match(/"estimationMethod"\s*:\s*"((?:[^"\\]|\\.)*)"/i)
-    || text.match(/"estimation_method"\s*:\s*"((?:[^"\\]|\\.)*)"/i);
-  const method = methodMatch ? methodMatch[1].slice(0, 200) : 'Scale-anchored (Gemini AI)';
-  return {
-    estimatedWeightKg: weight,
-    confidencePercent: confidence,
-    weightRangeKg: { min: weight * 0.6, max: weight * 1.5 },
-    estimatedVolumeCubicMetres: volume,
-    densityUsedKgM3: density,
-    geometryAssumed: geometry,
-    estimationMethod: method,
-    reasoning: reasoning || `Estimated ${weight} kg from image.`,
-    warningFlags: [],
-    improvementSuggestions: [],
-  };
-}
-
-async function callGeminiWithModel(apiKey, model, imageBase64, mimeType, contextStr) {
-  const url = `${GEMINI_API_BASE}/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const body = {
-    contents: [{
-      parts: [
-        { inline_data: { mime_type: mimeType || 'image/jpeg', data: imageBase64 } },
-        { text: `Context:\n${contextStr}\n\n${GEMINI_SYSTEM_PROMPT}` },
-      ],
-    }],
-    generationConfig: {
-      temperature: 0.2,
-      maxOutputTokens: 1024,
-      responseMimeType: 'application/json',
+/**
+ * Structured schema for weight estimation.
+ *
+ * Forcing the model to emit its scale reference and the three measured
+ * dimensions BEFORE the weight is what makes the estimate stable: it cannot
+ * jump straight to a guessed number, and the server can re-derive the volume
+ * from the dimensions to catch arithmetic errors.
+ */
+const WEIGHT_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    sceneScale: {
+      type: 'STRING',
+      enum: ['handful', 'tabletop', 'sack_or_crate', 'small_heap', 'large_pile', 'truckload'],
     },
-  };
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), 60000);
-  let res;
-  try {
-    res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-      signal: controller.signal,
-    });
-  } finally {
-    clearTimeout(timeoutId);
-  }
-  let data = await res.json().catch(() => ({}));
-  if (!res.ok && res.status === 429) {
-    await new Promise((r) => setTimeout(r, 2000));
-    res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    data = await res.json().catch(() => ({}));
-  }
-  if (!res.ok) {
-    const errMsg = data?.error?.message || data?.error || res.statusText;
-    return { ok: false, error: `${res.status}: ${errMsg}`, model };
-  }
-  const parts = data?.candidates?.[0]?.content?.parts || [];
-  let text = null;
-  let parsed = null;
-  const allText = parts.map((p) => (p?.text || '').trim()).filter(Boolean).join('\n');
-  for (let i = parts.length - 1; i >= 0; i--) {
-    const t = (parts[i]?.text || '').trim();
-    if (!t) continue;
-    parsed = tryParseGeminiJson(t);
-    if (parsed) {
-      text = t;
-      break;
-    }
-    if (!text) text = t;
-  }
-  if (!parsed && allText) parsed = tryParseGeminiJson(allText);
-  if (!text && !allText) {
-    const blockReason = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason;
-    return { ok: false, error: blockReason || 'No text in response', model };
-  }
-  if (!parsed) parsed = tryParseGeminiJson(text || allText);
-  if (!parsed) return { ok: false, error: 'Invalid JSON from model', model };
-  return { ok: true, result: parsed, model };
+    scaleReference: { type: 'STRING', description: 'The visible object used as a ruler' },
+    scaleReferenceRealSizeCm: { type: 'NUMBER' },
+    widthCm: { type: 'NUMBER' },
+    lengthCm: { type: 'NUMBER' },
+    depthCm: { type: 'NUMBER' },
+    geometryAssumed: {
+      type: 'STRING',
+      enum: ['box', 'cone', 'cylinder', 'dome', 'irregular_heap'],
+    },
+    fillFactor: { type: 'NUMBER', description: '0.3-0.9 fraction of the bounding shape actually filled' },
+    estimatedVolumeCubicMetres: { type: 'NUMBER' },
+    estimatedWeightKg: { type: 'NUMBER' },
+    confidencePercent: { type: 'NUMBER' },
+    materialMatchesDeclaredType: { type: 'BOOLEAN' },
+    reasoning: { type: 'STRING', description: 'Show the actual arithmetic for each step' },
+    warningFlags: { type: 'ARRAY', items: { type: 'STRING' } },
+    improvementSuggestions: { type: 'ARRAY', items: { type: 'STRING' } },
+  },
+  required: [
+    'sceneScale', 'scaleReference', 'scaleReferenceRealSizeCm', 'widthCm', 'lengthCm',
+    'depthCm', 'geometryAssumed', 'fillFactor', 'estimatedVolumeCubicMetres',
+    'estimatedWeightKg', 'confidencePercent', 'materialMatchesDeclaredType', 'reasoning',
+  ],
+};
+
+/** Plausible weight band per scene scale, used to catch order-of-magnitude errors. */
+const SCENE_SCALE_BANDS_KG = {
+  handful: [0.01, 2],
+  tabletop: [0.1, 8],
+  sack_or_crate: [3, 80],
+  small_heap: [30, 700],
+  large_pile: [200, 6000],
+  truckload: [1500, 40000],
+};
+
+function buildWeightPrompt(context) {
+  return `You are a measurement expert estimating the mass of agricultural waste from ONE photograph.
+
+CONTEXT
+${JSON.stringify(context, null, 2)}
+
+Follow every step in order. Do not skip ahead to a weight.
+
+STEP 1 — CLASSIFY THE SCENE SCALE
+Decide sceneScale from what is genuinely visible:
+  handful        a sample held in one hand, under 1 kg
+  tabletop       a bowl, plate or small sample on a surface, 0.2-8 kg
+  sack_or_crate  a bag, sack or crate of material, 5-80 kg
+  small_heap     a knee-high heap on the ground, 50-700 kg
+  large_pile     a waist-high or taller yard pile, 300-6000 kg
+  truckload      fills a trailer or truck bed, over 2000 kg
+Use people, hands, vehicles, doorways, walls and tools as cues. Do NOT assume the sample is
+small unless the photo actually shows a small sample, and do NOT assume a huge pile from a
+close-up crop. Judge honestly from the framing.
+
+STEP 2 — PICK A SCALE REFERENCE
+Name ONE clearly visible object of known real size and give scaleReferenceRealSizeCm.
+Useful anchors: adult hand width 9 cm, finger width 2 cm, whole coconut 15 cm, coconut shell
+half 12 cm, brick 19 cm, standard sack 60 cm, car wheel 60 cm, adult height 170 cm,
+doorway height 200 cm, straw stalk diameter 0.4 cm, sugarcane stalk diameter 3 cm,
+maize cob 18 cm. If nothing reliable is visible, say so in scaleReference, choose the most
+likely framing, and lower confidencePercent accordingly.
+
+STEP 3 — MEASURE THE MATERIAL
+Using that reference as a ruler, give widthCm, lengthCm and depthCm of the material itself
+(not the whole photo). depthCm is the height of the heap or the depth of the container.
+
+STEP 4 — COMPUTE VOLUME
+Pick geometryAssumed and compute estimatedVolumeCubicMetres from your Step 3 dimensions,
+converting cm to m by dividing by 100. Apply fillFactor (0.3-0.9) for how much of that
+bounding shape the material actually occupies.
+  box            V = w x l x d
+  cone           V = (1/3) x pi x (w/2)^2 x d
+  cylinder       V = pi x (w/2)^2 x d
+  dome           V = (2/3) x pi x (w/2) x (l/2) x d
+  irregular_heap V = w x l x d x 0.5
+
+STEP 5 — APPLY DENSITY
+estimatedWeightKg = estimatedVolumeCubicMetres x densityKgM3 x fillFactor, using the
+densityKgM3 from CONTEXT. That density is a bulk density and already accounts for the air
+gaps between pieces. Do the arithmetic carefully and show it in reasoning.
+
+STEP 6 — SANITY CHECK
+Confirm your weight sits inside the plausible band for the sceneScale you chose in Step 1.
+If it does not, recheck Step 3 — the dimensions are usually the error. Never force the answer
+to a preset value; correct the measurement instead.
+
+Set materialMatchesDeclaredType to false if the visible material is clearly not the
+wasteTypeLabel given in CONTEXT, and add a warning flag saying what you actually see.
+Set confidencePercent honestly: 80+ only with a solid scale reference and a fully visible
+pile; below 45 when the scale is guesswork or the material is cropped out of frame.`;
 }
 
+/** Recompute volume from the model's own dimensions, so bad arithmetic is caught. */
+function volumeFromDimensions(widthCm, lengthCm, depthCm, geometry) {
+  const w = Math.max(0, Number(widthCm) || 0) / 100;
+  const l = Math.max(0, Number(lengthCm) || 0) / 100;
+  const d = Math.max(0, Number(depthCm) || 0) / 100;
+  if (!(w > 0 && l > 0 && d > 0)) return null;
+  switch (geometry) {
+    case 'cone':
+      return (1 / 3) * Math.PI * (w / 2) * (l / 2) * d;
+    case 'cylinder':
+      return Math.PI * (w / 2) * (l / 2) * d;
+    case 'dome':
+      return (2 / 3) * Math.PI * (w / 2) * (l / 2) * d;
+    case 'irregular_heap':
+      return w * l * d * 0.5;
+    case 'box':
+    default:
+      return w * l * d;
+  }
+}
+
+/**
+ * Validate and repair one Gemini sample.
+ * Returns null when the sample is unusable.
+ */
+function normaliseSample(json, densityKgM3) {
+  if (!json || typeof json !== 'object') return null;
+
+  const geometry = String(json.geometryAssumed || 'irregular_heap');
+  const fillFactor = Math.min(0.95, Math.max(0.2, Number(json.fillFactor) || 0.5));
+  const modelWeight = Number(json.estimatedWeightKg);
+  const modelVolume = Number(json.estimatedVolumeCubicMetres);
+
+  // Prefer volume re-derived from the reported dimensions; the model's own
+  // multiplication is the step it most often gets wrong.
+  const derivedVolume = volumeFromDimensions(json.widthCm, json.lengthCm, json.depthCm, geometry);
+  const volume = Number.isFinite(derivedVolume) && derivedVolume > 0
+    ? derivedVolume
+    : (Number.isFinite(modelVolume) && modelVolume > 0 ? modelVolume : null);
+
+  let weightKg = null;
+  let recomputed = false;
+  if (volume) {
+    const derivedWeight = volume * densityKgM3 * fillFactor;
+    // Trust the model's number when it broadly agrees with the geometry; if it
+    // is off by more than 3x, the arithmetic is wrong — use the derived value.
+    if (Number.isFinite(modelWeight) && modelWeight > 0) {
+      const ratio = derivedWeight > 0 ? modelWeight / derivedWeight : Infinity;
+      if (ratio > 3 || ratio < 1 / 3) {
+        weightKg = derivedWeight;
+        recomputed = true;
+      } else {
+        weightKg = modelWeight;
+      }
+    } else {
+      weightKg = derivedWeight;
+      recomputed = true;
+    }
+  } else if (Number.isFinite(modelWeight) && modelWeight > 0) {
+    weightKg = modelWeight;
+  }
+
+  if (!Number.isFinite(weightKg) || weightKg <= 0 || weightKg > 1e6) return null;
+
+  // Clamp into the plausible band for the scene the model itself identified.
+  const scene = String(json.sceneScale || '');
+  const band = SCENE_SCALE_BANDS_KG[scene];
+  let clampedToBand = false;
+  if (band) {
+    const [lo, hi] = band;
+    if (weightKg < lo) { weightKg = lo; clampedToBand = true; }
+    else if (weightKg > hi) { weightKg = hi; clampedToBand = true; }
+  }
+
+  return {
+    estimatedWeightKg: weightKg,
+    estimatedVolumeCubicMetres: volume || weightKg / Math.max(1, densityKgM3),
+    confidencePercent: Math.min(100, Math.max(0, Number(json.confidencePercent) || 60)),
+    sceneScale: scene || 'unknown',
+    scaleReference: String(json.scaleReference || 'none identified').slice(0, 160),
+    scaleReferenceRealSizeCm: Number(json.scaleReferenceRealSizeCm) || null,
+    dimensionsCm: {
+      width: Number(json.widthCm) || null,
+      length: Number(json.lengthCm) || null,
+      depth: Number(json.depthCm) || null,
+    },
+    geometryAssumed: geometry,
+    fillFactor,
+    materialMatchesDeclaredType: json.materialMatchesDeclaredType !== false,
+    reasoning: String(json.reasoning || '').slice(0, 2000),
+    warningFlags: Array.isArray(json.warningFlags) ? json.warningFlags.map(String) : [],
+    improvementSuggestions: Array.isArray(json.improvementSuggestions)
+      ? json.improvementSuggestions.map(String)
+      : [],
+    recomputed,
+    clampedToBand,
+  };
+}
+
+function median(numbers) {
+  const sorted = [...numbers].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+/**
+ * Run N independent passes and combine them by median.
+ *
+ * Self-consistency is what makes this trustworthy: any single pass can misjudge
+ * the scale badly, but the median of several rarely does. The spread across
+ * samples also gives an honest confidence signal and a real weight range.
+ */
 async function callGemini(imageBase64, mimeType, context) {
-  const apiKey = (
-    (process.env.GEMINI_API_KEY || '').trim() ||
-    (process.env.GOOGLE_VISION_API_KEY || '').trim() ||
-    (process.env.GOOGLE_CLOUD_VISION_API_KEY || '').trim()
-  );
-  if (!apiKey) {
-    console.warn('Gemini: GEMINI_API_KEY (or GOOGLE_VISION_API_KEY) is not set in environment');
+  if (!hasGeminiKey()) {
+    console.warn('Gemini: GEMINI_API_KEY is not set in server/.env');
     return { result: null, noKey: true, errorMessage: null };
   }
-  const contextStr = JSON.stringify(context, null, 2);
-  const modelsToTry = [GEMINI_MODEL_PRIMARY, ...GEMINI_MODEL_FALLBACKS.filter((m) => m !== GEMINI_MODEL_PRIMARY)];
-  let lastError = 'Gemini request failed';
-  for (const model of modelsToTry) {
-    try {
-      const out = await callGeminiWithModel(apiKey, model, imageBase64, mimeType, contextStr);
-      if (out.ok) {
-        return { result: out.result, noKey: false, errorMessage: null };
-      }
-      lastError = out.error || lastError;
-      if (out.error && !String(out.error).includes('not found') && !String(out.error).includes('404')) {
-        break;
-      }
-    } catch (e) {
-      lastError = (e && (e.message || e.reason)) || String(e) || lastError;
-    }
+
+  const densityKgM3 = Number(context.densityKgM3) || 120;
+  const basePrompt = buildWeightPrompt(context);
+
+  const runSample = async (index) => {
+    const out = await geminiGenerateJson({
+      parts: [
+        imagePart(imageBase64, mimeType),
+        // Vary the trailing line so identical prompts do not collapse to an
+        // identical cached completion across samples.
+        textPart(`${basePrompt}\n\n(independent analysis pass ${index + 1} of ${WEIGHT_SAMPLES})`),
+      ],
+      schema: WEIGHT_SCHEMA,
+      temperature: 0.35,
+      maxOutputTokens: 4096,
+      timeoutMs: 90000,
+      maxRetries: 1,
+    });
+    if (!out.ok) return { error: out.error };
+    return { sample: normaliseSample(out.json, densityKgM3), model: out.model };
+  };
+
+  const settled = await Promise.all(
+    Array.from({ length: WEIGHT_SAMPLES }, (_, i) => runSample(i).catch((e) => ({ error: e?.message || 'sample failed' }))),
+  );
+
+  const samples = settled.map((s) => s.sample).filter(Boolean);
+  const errors = settled.map((s) => s.error).filter(Boolean);
+  const modelUsed = settled.find((s) => s.model)?.model || null;
+
+  if (samples.length === 0) {
+    const message = errors[0] || 'Gemini returned no usable estimate';
+    console.warn('Gemini weight estimation failed:', message);
+    return { result: null, noKey: false, errorMessage: message };
   }
-  console.warn('Gemini API error (all models tried):', lastError);
-  return { result: null, noKey: false, errorMessage: lastError };
+
+  const weights = samples.map((s) => s.estimatedWeightKg);
+  const medianWeight = median(weights);
+  // The sample closest to the median carries the reasoning we report, so the
+  // explanation always matches the number shown.
+  const representative = samples.reduce((best, s) =>
+    Math.abs(s.estimatedWeightKg - medianWeight) < Math.abs(best.estimatedWeightKg - medianWeight) ? s : best,
+  samples[0]);
+
+  const lo = Math.min(...weights);
+  const hi = Math.max(...weights);
+  const spreadRatio = lo > 0 ? hi / lo : Infinity;
+
+  // Agreement between samples is strong evidence; disagreement is a real warning.
+  let confidence = median(samples.map((s) => s.confidencePercent));
+  if (samples.length > 1) {
+    if (spreadRatio <= 1.3) confidence = Math.min(95, confidence + 10);
+    else if (spreadRatio <= 2) confidence = Math.min(90, confidence);
+    else if (spreadRatio <= 4) confidence = Math.max(25, confidence - 20);
+    else confidence = Math.max(15, confidence - 35);
+  } else {
+    confidence = Math.min(confidence, 60);
+  }
+
+  const warningFlags = [...new Set(samples.flatMap((s) => s.warningFlags))];
+  const improvementSuggestions = [...new Set(samples.flatMap((s) => s.improvementSuggestions))];
+  if (samples.length > 1 && spreadRatio > 2.5) {
+    warningFlags.push(
+      `AI passes disagreed (${lo.toFixed(1)}-${hi.toFixed(1)} kg) — scale is ambiguous in this photo.`,
+    );
+    improvementSuggestions.push('Include a known object (your hand, a sack or a brick) beside the material for scale.');
+  }
+  if (!representative.materialMatchesDeclaredType) {
+    warningFlags.push('The material in the photo may not match the selected waste type.');
+  }
+  if (samples.length < WEIGHT_SAMPLES && errors.length) {
+    improvementSuggestions.push(`${errors.length} of ${WEIGHT_SAMPLES} AI passes failed — estimate uses ${samples.length}.`);
+  }
+
+  return {
+    result: {
+      estimatedWeightKg: medianWeight,
+      estimatedVolumeCubicMetres: representative.estimatedVolumeCubicMetres,
+      confidencePercent: Math.round(confidence),
+      // A real observed range beats a fixed +/-40% guess.
+      weightRangeKg: samples.length > 1
+        ? { min: lo, max: hi }
+        : { min: medianWeight * 0.6, max: medianWeight * 1.5 },
+      densityUsedKgM3: densityKgM3,
+      geometryAssumed: representative.geometryAssumed,
+      estimationMethod: `Gemini scale-anchored measurement (${representative.scaleReference}`
+        + `${representative.scaleReferenceRealSizeCm ? ` ≈ ${representative.scaleReferenceRealSizeCm} cm` : ''})`
+        + `, median of ${samples.length} pass${samples.length > 1 ? 'es' : ''}`,
+      reasoning: representative.reasoning,
+      sceneScale: representative.sceneScale,
+      scaleReference: representative.scaleReference,
+      dimensionsCm: representative.dimensionsCm,
+      fillFactor: representative.fillFactor,
+      sampleWeightsKg: weights,
+      sampleCount: samples.length,
+      agreementRatio: Number.isFinite(spreadRatio) ? Number(spreadRatio.toFixed(2)) : null,
+      materialMatchesDeclaredType: representative.materialMatchesDeclaredType,
+      warningFlags,
+      improvementSuggestions,
+      model: modelUsed,
+    },
+    noKey: false,
+    errorMessage: null,
+  };
 }
 
-export async function testGeminiConnection() {
-  const apiKey = (
-    (process.env.GEMINI_API_KEY || '').trim() ||
-    (process.env.GOOGLE_VISION_API_KEY || '').trim() ||
-    (process.env.GOOGLE_CLOUD_VISION_API_KEY || '').trim()
-  );
-  if (!apiKey) {
-    return { ok: false, error: 'No API key set. Set GEMINI_API_KEY or GOOGLE_VISION_API_KEY in server/.env' };
-  }
-  const model = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ contents: [{ parts: [{ text: 'Reply with OK' }] }] }),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const msg = data?.error?.message || data?.error?.code || res.statusText;
-      return { ok: false, error: `${res.status}: ${msg}` };
-    }
-    return { ok: true };
-  } catch (e) {
-    return { ok: false, error: (e && (e.message || e.reason)) || String(e) };
-  }
-}
+export { testGeminiConnection } from './geminiClient.js';
 
 export async function estimateWeightFromBuffer({
   buffer,
@@ -555,13 +587,15 @@ export async function estimateWeightFromBuffer({
   const visionBase64 = buffer.toString('base64');
   const { buffer: geminiBuffer, mimeType: geminiMime } = await resizeForGemini(buffer, mimeType);
   const geminiBase64 = geminiBuffer.toString('base64');
-  const apiKey = (
+
+  // Cloud Vision only — a Gemini/AI Studio key is NOT valid here (Vision rejects
+  // API keys outright with 401 CREDENTIALS_MISSING), so never pass it through.
+  const visionApiKey = (
     (process.env.GOOGLE_VISION_API_KEY || '').trim() ||
-    (process.env.GOOGLE_CLOUD_VISION_API_KEY || '').trim() ||
-    (process.env.GEMINI_API_KEY || '').trim()
+    (process.env.GOOGLE_CLOUD_VISION_API_KEY || '').trim()
   );
   let getToken;
-  if (!apiKey && (process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim()) {
+  if (!visionApiKey && (process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim()) {
     const auth = new GoogleAuth({ scopes: GOOGLE_CLOUD_SCOPE });
     getToken = async () => {
       const client = await auth.getClient();
@@ -569,17 +603,27 @@ export async function estimateWeightFromBuffer({
       return creds.access_token;
     };
   }
+  const visionEnabled = Boolean(visionApiKey || getToken);
 
   let visionResponse = {};
   let sharpResult = { width: 0, height: 0, channels: 0, aspectRatio: 1, imageAngle: 'unknown' };
 
-  try {
-    [visionResponse, sharpResult] = await Promise.all([
-      callVisionApi(visionBase64, apiKey, getToken),
-      sharpAnalysis(buffer),
-    ]);
-  } catch (e) {
-    console.warn('Vision or Sharp error:', e.message);
+  // allSettled, not all: a Vision failure must not discard the sharp metadata.
+  // (Previously one rejected promise threw away the image dimensions, leaving
+  // width/height at 1 and starving the estimator of context.)
+  const [visionSettled, sharpSettled] = await Promise.allSettled([
+    visionEnabled ? callVisionApi(visionBase64, visionApiKey, getToken) : Promise.resolve({}),
+    sharpAnalysis(buffer),
+  ]);
+  if (visionSettled.status === 'fulfilled') {
+    visionResponse = visionSettled.value || {};
+  } else if (visionEnabled) {
+    console.warn('Vision API error:', visionSettled.reason?.message || visionSettled.reason);
+  }
+  if (sharpSettled.status === 'fulfilled') {
+    sharpResult = sharpSettled.value || sharpResult;
+  } else {
+    console.warn('Sharp metadata error:', sharpSettled.reason?.message || sharpSettled.reason);
   }
 
   const safeSearch = visionResponse.safeSearchAnnotation || {};
@@ -622,6 +666,7 @@ export async function estimateWeightFromBuffer({
   let reasoning;
   let warningFlags = [];
   let improvementSuggestions = [];
+  let geminiDetail = null;
 
   const { result: geminiResult, noKey: geminiNoKey, errorMessage: geminiError } = await callGemini(geminiBase64, geminiMime || mimeType || 'image/jpeg', geminiContext);
 
@@ -629,14 +674,33 @@ export async function estimateWeightFromBuffer({
     weightKg = Number(geminiResult.estimatedWeightKg);
     volumeM3 = Number(geminiResult.estimatedVolumeCubicMetres) || weightKg / densityKgM3;
     volumeCm3 = volumeM3 * 1_000_000;
-    if (isHandheld && weightKg > HANDHELD_WEIGHT_CAP_KG) weightKg = Math.min(weightKg, HANDHELD_WEIGHT_CAP_KG);
-    if (isHandheld && weightKg > HANDHELD_SANITY_CAP_KG) weightKg = Math.min(weightKg, 0.025);
+    // Only clamp when Vision actually saw a hand AND the model itself judged the
+    // scene to be hand-scale. The previous code slammed any handheld result over
+    // 0.5 kg down to a flat 0.025 kg, which destroyed otherwise good estimates.
+    if (isHandheld && geminiResult.sceneScale === 'handful' && weightKg > HANDHELD_WEIGHT_CAP_KG) {
+      warningFlags.push(`Capped to ${HANDHELD_WEIGHT_CAP_KG} kg — a hand-held sample cannot weigh more.`);
+      weightKg = HANDHELD_WEIGHT_CAP_KG;
+      volumeM3 = weightKg / densityKgM3;
+      volumeCm3 = volumeM3 * 1_000_000;
+    }
     geometryAssumed = String(geminiResult.geometryAssumed || 'unknown');
     estimationMethod = String(geminiResult.estimationMethod || 'Gemini AI').slice(0, 200);
     confidencePercent = Math.min(100, Math.max(0, Number(geminiResult.confidencePercent) || 70));
     reasoning = String(geminiResult.reasoning || '');
-    warningFlags = Array.isArray(geminiResult.warningFlags) ? geminiResult.warningFlags : [];
+    warningFlags = [...warningFlags, ...(Array.isArray(geminiResult.warningFlags) ? geminiResult.warningFlags : [])];
     improvementSuggestions = Array.isArray(geminiResult.improvementSuggestions) ? geminiResult.improvementSuggestions : [];
+    geminiDetail = {
+      sceneScale: geminiResult.sceneScale,
+      scaleReference: geminiResult.scaleReference,
+      dimensionsCm: geminiResult.dimensionsCm,
+      fillFactor: geminiResult.fillFactor,
+      sampleWeightsKg: geminiResult.sampleWeightsKg,
+      sampleCount: geminiResult.sampleCount,
+      agreementRatio: geminiResult.agreementRatio,
+      materialMatchesDeclaredType: geminiResult.materialMatchesDeclaredType,
+      model: geminiResult.model,
+      weightRangeKg: geminiResult.weightRangeKg,
+    };
   } else {
     if (anchor && (anchor.anchorType === 'hand' || anchor.anchorType === 'finger')) {
       const pileWidthPx = anchor.handWidthPx * 1.0;
@@ -675,11 +739,17 @@ export async function estimateWeightFromBuffer({
     }
   }
 
-  const minKg = weightKg * 0.6;
-  const maxKg = weightKg * 1.5;
+  // Prefer the range actually observed across AI passes over a fixed ±40% guess.
+  const minKg = geminiDetail?.weightRangeKg?.min ?? weightKg * 0.6;
+  const maxKg = geminiDetail?.weightRangeKg?.max ?? weightKg * 1.5;
   const estimatedWeightTonnes = weightKg / 1000;
   const wasteCreditPreview = (weightKg / 1000) * densityKgM3 * 0.001 * CARBON_FACTOR_KG_PER_TONNE * 10;
   const processingTimeMs = Date.now() - start;
+
+  const dims = geminiDetail?.dimensionsCm || null;
+  const anchorsUsed = [];
+  if (scaleAnchorLabel !== 'None') anchorsUsed.push(`Scale Anchor: ${scaleAnchorLabel}`);
+  if (geminiDetail?.scaleReference) anchorsUsed.push(`AI reference: ${geminiDetail.scaleReference}`);
 
   const estimation = {
     estimatedWeightKg: weightKg,
@@ -692,19 +762,32 @@ export async function estimateWeightFromBuffer({
     densityUsedKgM3: densityKgM3,
     geometryAssumed,
     estimationMethod,
-    anchorsUsed: scaleAnchorLabel !== 'None' ? [`Scale Anchor: ${scaleAnchorLabel}`] : [],
+    anchorsUsed,
     materialConfidence: hasWasteType ? 'high' : 'medium',
     wasteTypeConfirmed: Boolean(hasWasteType),
     wasteTypeDetected: userSelectedLabel || 'Unknown',
-    dimensionEstimatesMetres: { estimatedLength: null, estimatedWidth: null, estimatedHeight: null },
+    dimensionEstimatesMetres: dims
+      ? {
+        estimatedLength: dims.length ? dims.length / 100 : null,
+        estimatedWidth: dims.width ? dims.width / 100 : null,
+        estimatedHeight: dims.depth ? dims.depth / 100 : null,
+      }
+      : { estimatedLength: null, estimatedWidth: null, estimatedHeight: null },
     reasoning,
-    warningFlags: warningFlags.length ? warningFlags : (scaleAnchorLabel === 'None' ? ['No scale anchor detected — confidence reduced.'] : []),
-    improvementSuggestions: improvementSuggestions.length ? improvementSuggestions : (scaleAnchorLabel === 'None' ? ['Include your hand in the frame for handheld samples.'] : []),
+    warningFlags: warningFlags.length ? warningFlags : [],
+    improvementSuggestions: improvementSuggestions.length ? improvementSuggestions : [],
     wasteCreditPreview: Math.round(wasteCreditPreview * 100) / 100,
     certificationStandard: CERTIFICATION_STANDARD,
-    scaleAnchor: scaleAnchorLabel,
+    scaleAnchor: geminiDetail?.scaleReference || scaleAnchorLabel,
     isHandheld,
     imageAngle: sharpResult.imageAngle || 'unknown',
+    // Diagnostics: how the number was reached and how much the passes agreed.
+    aiSceneScale: geminiDetail?.sceneScale || null,
+    aiSampleWeightsKg: geminiDetail?.sampleWeightsKg || null,
+    aiSampleCount: geminiDetail?.sampleCount || 0,
+    aiAgreementRatio: geminiDetail?.agreementRatio ?? null,
+    aiModel: geminiDetail?.model || null,
+    usedAi: Boolean(geminiDetail),
   };
 
   const imageAnalysis = {

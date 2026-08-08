@@ -16,6 +16,7 @@ import notificationsRoutes from './routes/notifications.js';
 import ordersRoutes from './routes/orders.js';
 import cropsRoutes from './routes/crops.js';
 import priceRoutes from './routes/price.js';
+import autopilotRoutes from './routes/autopilot.js';
 import startupRatingRoutes from './routes/startupRating.js';
 import farmerRatingRoutes from './routes/farmerRating.js';
 import startupsRoutes from './routes/startups.js';
@@ -127,6 +128,7 @@ app.use('/api/notifications', notificationsRoutes);
 app.use('/api/orders', ordersRoutes);
 app.use('/api/crops', cropsRoutes);
 app.use('/api/price', priceRoutes);
+app.use('/api/autopilot', autopilotRoutes);
 app.use('/api/startup', startupRatingRoutes);
 app.use('/api/farmer', farmerRatingRoutes);
 app.use('/api/startups', startupsRoutes);
@@ -232,6 +234,21 @@ httpServer.listen(PORT, HOST, () => {
       console.log('✅ Loaded persisted provisions and payments from file store');
     } catch (e) {
       console.warn('⚠️ Could not load persisted data:', e?.message || e);
+    }
+
+    // Warm the live-price cache for the default city in the background so the
+    // first visit to Live Prices is served from cache instead of waiting on
+    // dozens of searches. Already-cached crops are skipped, so a restart with a
+    // populated cache file costs nothing.
+    if (process.env.LIVE_PRICE_WARM !== '0') {
+      try {
+        const { warmCache } = await import('./services/liveMarketPrice.js');
+        const { CROP_WASTE_KEYS } = await import('./config/cropWasteKeys.js');
+        warmCache(CROP_WASTE_KEYS, process.env.LIVE_PRICE_WARM_CITY || 'Chennai');
+        console.log(`🔥 Warming live-price cache for ${CROP_WASTE_KEYS.length} crop types`);
+      } catch (e) {
+        console.warn('⚠️ Could not warm live-price cache:', e?.message || e);
+      }
     }
     const geminiKey = (process.env.GEMINI_API_KEY || process.env.GOOGLE_VISION_API_KEY || '').trim();
     const geminiModel = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();

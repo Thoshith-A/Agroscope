@@ -119,7 +119,7 @@ export default function PriceOracle({
                   <span className="text-xs font-medium text-[var(--harvest)]">Market rate</span>
                 </div>
                 <div className="mt-3 text-[10px] uppercase tracking-wider text-[var(--text-muted)]">
-                  🟢 From DeepSeek (chat)
+                  🟢 From AI negotiator (chat)
                 </div>
               </>
             ) : (

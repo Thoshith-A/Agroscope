@@ -9,6 +9,12 @@ export interface LivePriceResult {
   lastUpdated: string;
   carbonValuePerTon: number;
   totalLotValue: number;
+  /** True when the price came from a real scraped quote rather than the reference band. */
+  isLive?: boolean;
+  /** The exact phrase the price was read from, when scraped. */
+  evidenceQuote?: string | null;
+  /** True when the quote was specific to the requested city rather than national. */
+  isCitySpecific?: boolean;
 }
 
 export function useLivePrice(wasteType: string, city: string, quantityTons: number = 1) {

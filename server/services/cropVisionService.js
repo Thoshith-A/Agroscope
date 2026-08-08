@@ -1,14 +1,15 @@
 // server/services/cropVisionService.js
-// Detect crop type from an image: Google Cloud Vision first, then Gemini (same API as estimation model).
+// Detect crop type from an image. Gemini is the primary detector; Google Cloud
+// Vision label detection is used only when a real Vision credential is present
+// (Vision rejects plain API keys, so a Gemini key alone can never drive it).
 
 import fetch from 'node-fetch';
 import { GoogleAuth } from 'google-auth-library';
+import { geminiGenerateJson, imagePart, textPart, hasGeminiKey } from './geminiClient.js';
 
 const VISION_ENDPOINT = 'https://vision.googleapis.com/v1/images:annotate';
-const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta/models';
 const GOOGLE_CLOUD_SCOPE = ['https://www.googleapis.com/auth/cloud-platform'];
 const MAX_LABEL_RESULTS = 10;
-const GEMINI_MODEL = (process.env.GEMINI_MODEL || 'gemini-2.5-flash').trim();
 
 // International agricultural waste types — match Vision API labels to our crop types (order: more specific first).
 const CROP_LABEL_RULES = [
@@ -188,117 +189,152 @@ function mapFilenameToCrop(filename) {
 }
 
 /**
- * Detect crop type using Gemini (same API key as weight estimation model).
- * Used when Vision API is not enabled or fails.
+ * Response schema for crop detection. `cropType` is an enum, so the model can
+ * only ever return a label the UI already knows — no fuzzy string matching, no
+ * hallucinated crop names.
  */
-async function detectCropViaGemini(imageBase64, filenameHint) {
-  const apiKey = (
-    (process.env.GEMINI_API_KEY || '').trim() ||
-    (process.env.GOOGLE_VISION_API_KEY || '').trim() ||
-    (process.env.GOOGLE_CLOUD_VISION_API_KEY || '').trim()
-  );
-  if (!apiKey) {
-    return { cropType: null, labels: [], source: 'gemini', error: 'No Gemini/API key set' };
-  }
-  const cropListStr = CROP_TYPE_LIST.map((c) => `"${c}"`).join(', ');
-  const prompt = `You are an expert at identifying agricultural crop waste from photos. Look at this image and choose the ONE best-matching crop waste type from this exact list (reply with that label only, or "Other Agricultural Waste" if unsure): ${cropListStr}. If the filename hint suggests a crop, you may use it: ${filenameHint || 'none'}. Reply with valid JSON only: {"cropType":"<exact label from list>"}.`;
-  const url = `${GEMINI_API_BASE}/${GEMINI_MODEL}:generateContent?key=${encodeURIComponent(apiKey)}`;
-  const body = {
-    contents: [{
-      parts: [
-        { inline_data: { mime_type: 'image/jpeg', data: imageBase64 } },
-        { text: prompt },
-      ],
-    }],
-    generationConfig: {
-      temperature: 0.2,
-      maxOutputTokens: 128,
-      responseMimeType: 'application/json',
+const CROP_DETECTION_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    cropType: { type: 'STRING', enum: CROP_TYPE_LIST },
+    confidence: { type: 'NUMBER', description: '0-100 confidence in the chosen label' },
+    visibleLabels: {
+      type: 'ARRAY',
+      items: { type: 'STRING' },
+      description: 'Up to 5 short descriptions of what is actually visible',
     },
-  };
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(body),
-    });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) {
-      const msg = data?.error?.message || res.statusText;
-      return { cropType: null, labels: [], source: 'gemini', error: msg };
-    }
-    const text = data?.candidates?.[0]?.content?.parts?.map((p) => p?.text || '').join('').trim();
-    if (!text) return { cropType: null, labels: [], source: 'gemini' };
-    const parsed = (() => {
-      try {
-        const cleaned = text.replace(/^```(?:json)?\s*/i, '').replace(/\s*```\s*$/i, '').trim();
-        return JSON.parse(cleaned);
-      } catch {
-        const match = text.match(/"cropType"\s*:\s*"([^"]+)"/);
-        return match ? { cropType: match[1].trim() } : null;
-      }
-    })();
-    const suggested = parsed?.cropType && String(parsed.cropType).trim();
-    const matched = suggested && (CROP_TYPE_LIST.find((c) => c.toLowerCase() === suggested.toLowerCase()) || CROP_TYPE_LIST.find((c) => c.includes(suggested) || suggested.includes(c)));
-    return {
-      cropType: matched || mapFilenameToCrop(filenameHint),
-      labels: suggested ? [suggested] : [],
-      source: 'gemini',
-    };
-  } catch (e) {
-    return { cropType: null, labels: [], source: 'gemini', error: e?.message || 'Gemini request failed' };
+    isAgriculturalWaste: { type: 'BOOLEAN' },
+  },
+  required: ['cropType', 'confidence', 'visibleLabels', 'isAgriculturalWaste'],
+};
+
+const CROP_PROMPT = `You identify agricultural crop waste and residue from a photograph.
+
+Look carefully at the image and pick the single best-matching crop waste type from the allowed list.
+
+Rules:
+- Judge from what you actually SEE. Identify the plant material by its shape, colour and texture.
+- Set isAgriculturalWaste to false if the photo shows something that is not crop waste or residue
+  (a person, a pet, a building, a vehicle, packaged food, an empty scene). Still pick the closest
+  list entry, but report low confidence so the app can ask for a better photo.
+- confidence should reflect genuine visual certainty: 90+ only when the material is unmistakable,
+  50-80 when plausible but partly obscured, below 40 when you are mostly guessing.
+- visibleLabels must describe what is genuinely in the frame (e.g. "brown fibrous husks",
+  "split coconut shells", "stacked dry stalks").
+- Use "Other Agricultural Waste" when it is clearly crop waste but matches no specific entry.`;
+
+/**
+ * Detect crop type using Gemini. This is the primary detector — Cloud Vision
+ * cannot run on an API key, so for most deployments this is the only path.
+ */
+async function detectCropViaGemini(imageBase64, filenameHint, mimeType = 'image/jpeg') {
+  if (!hasGeminiKey()) {
+    return { cropType: null, labels: [], source: 'gemini', error: 'GEMINI_API_KEY is not set in server/.env' };
   }
+
+  const hintLine = filenameHint
+    ? `\n\nThe uploaded file is named "${filenameHint}". Treat this as a weak hint only — trust the image over the filename if they disagree.`
+    : '';
+
+  const out = await geminiGenerateJson({
+    parts: [imagePart(imageBase64, mimeType), textPart(CROP_PROMPT + hintLine)],
+    schema: CROP_DETECTION_SCHEMA,
+    temperature: 0.1,
+    maxOutputTokens: 2048,
+    timeoutMs: 45000,
+  });
+
+  if (!out.ok) {
+    return { cropType: null, labels: [], source: 'gemini', error: out.error };
+  }
+
+  const { cropType, confidence, visibleLabels, isAgriculturalWaste } = out.json;
+  // The enum guarantees membership, but verify rather than trust.
+  const matched = CROP_TYPE_LIST.find((c) => c === cropType)
+    || CROP_TYPE_LIST.find((c) => c.toLowerCase() === String(cropType || '').toLowerCase());
+
+  return {
+    cropType: matched || mapFilenameToCrop(filenameHint),
+    labels: Array.isArray(visibleLabels) ? visibleLabels.slice(0, 5) : [],
+    confidence: Math.min(100, Math.max(0, Number(confidence) || 0)),
+    isAgriculturalWaste: isAgriculturalWaste !== false,
+    source: 'gemini',
+    model: out.model,
+  };
 }
 
-export async function detectCropFromBase64(imageBase64, filenameHint = null) {
+export async function detectCropFromBase64(imageBase64, filenameHint = null, mimeType = 'image/jpeg') {
   const visionApiKey = (process.env.GOOGLE_VISION_API_KEY || process.env.GOOGLE_CLOUD_VISION_API_KEY || '').trim();
   const hasServiceAccount = Boolean((process.env.GOOGLE_APPLICATION_CREDENTIALS || '').trim());
-  const geminiKey = (process.env.GEMINI_API_KEY || '').trim();
+  const geminiAvailable = hasGeminiKey();
+
+  if (!geminiAvailable && !visionApiKey && !hasServiceAccount) {
+    throw new Error('Set GEMINI_API_KEY in server/.env for crop detection.');
+  }
 
   let labelTexts = [];
   let matchedCrop = null;
+  let confidence = null;
+  let source = null;
+  let isAgriculturalWaste = true;
+  let geminiError = null;
 
-  if (visionApiKey || hasServiceAccount) {
+  // Gemini first: it reasons about the material directly instead of keyword
+  // matching generic Vision labels, so it is both more accurate and the only
+  // path that works with an AI Studio key.
+  if (geminiAvailable) {
+    const geminiResult = await detectCropViaGemini(imageBase64, filenameHint || null, mimeType);
+    if (geminiResult.cropType) {
+      matchedCrop = geminiResult.cropType;
+      labelTexts = geminiResult.labels || [];
+      confidence = geminiResult.confidence ?? null;
+      isAgriculturalWaste = geminiResult.isAgriculturalWaste !== false;
+      source = 'gemini';
+    } else {
+      geminiError = geminiResult.error || null;
+    }
+  }
+
+  // Cloud Vision label detection as a secondary signal, only with real credentials.
+  if (!matchedCrop && (visionApiKey || hasServiceAccount)) {
     let json = null;
     if (visionApiKey) {
       try {
         json = await callVisionWithApiKey(imageBase64, visionApiKey);
-      } catch (_) {
-        /* fall through to Gemini */
-      }
+      } catch (_) { /* try service account next */ }
     }
     if (!json && hasServiceAccount) {
       try {
         json = await callVisionWithServiceAccount(imageBase64);
-      } catch (_) {
-        /* fall through to Gemini */
-      }
+      } catch (_) { /* fall through to filename hint */ }
     }
     if (json) {
       const labels = json?.responses?.[0]?.labelAnnotations || [];
       labelTexts = labels.map((l) => String(l.description || '').toLowerCase());
       matchedCrop = mapLabelsToCrop(labelTexts);
-    }
-  }
-
-  if (!matchedCrop && (geminiKey || visionApiKey)) {
-    const geminiResult = await detectCropViaGemini(imageBase64, filenameHint || null);
-    if (geminiResult.cropType) {
-      matchedCrop = geminiResult.cropType;
-      if (geminiResult.labels?.length) labelTexts = geminiResult.labels;
+      if (matchedCrop) source = 'vision';
     }
   }
 
   if (!matchedCrop && filenameHint) {
     matchedCrop = mapFilenameToCrop(filenameHint);
+    if (matchedCrop) {
+      source = 'filename';
+      confidence = 30;
+    }
   }
 
-  if (!matchedCrop && !geminiKey && !visionApiKey && !hasServiceAccount) {
-    throw new Error('Set GEMINI_API_KEY or GOOGLE_VISION_API_KEY (or GOOGLE_APPLICATION_CREDENTIALS) in server/.env for crop detection.');
+  // Nothing matched and Gemini itself errored — surface the real reason so the
+  // client shows "check your key/quota" instead of "no crop detected".
+  if (!matchedCrop && geminiError) {
+    throw new Error(geminiError);
   }
 
   return {
     cropType: matchedCrop,
     labels: labelTexts,
+    confidence,
+    source,
+    isAgriculturalWaste,
   };
 }

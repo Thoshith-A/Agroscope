@@ -1,12 +1,50 @@
 /**
- * AgroScope AI Price Negotiation — DeepSeek + Tavily proxy.
+ * AgroScope AI Price Negotiation — Gemini or DeepSeek, enriched with Tavily search.
  * GET /api/price-negotiation/market-price, POST /api/price-negotiation/chat (SSE stream).
- * API keys must be in server .env: DEEPSEEK_API_KEY, TAVILY_API_KEY.
+ *
+ * Provider is chosen by NEGOTIATION_AI_PROVIDER ("gemini" | "deepseek" | "auto").
+ * With "auto" (the default) Gemini is used when GEMINI_API_KEY is set, otherwise
+ * DeepSeek. Whichever provider runs, the wire format stays OpenAI-style SSE so
+ * the existing frontend parser is unchanged.
  */
 import express from 'express';
 import fetch from 'node-fetch';
+import { geminiStream, geminiGenerate, textPart, hasGeminiKey } from '../services/geminiClient.js';
 
 const router = express.Router();
+
+function deepseekKey() {
+  const key = process.env.DEEPSEEK_API_KEY ? String(process.env.DEEPSEEK_API_KEY).trim() : '';
+  return key.length >= 10 ? key : '';
+}
+
+/** Which AI backs the negotiation chat right now. */
+function resolveProvider() {
+  const configured = (process.env.NEGOTIATION_AI_PROVIDER || 'auto').trim().toLowerCase();
+  if (configured === 'gemini') return hasGeminiKey() ? 'gemini' : (deepseekKey() ? 'deepseek' : null);
+  if (configured === 'deepseek') return deepseekKey() ? 'deepseek' : (hasGeminiKey() ? 'gemini' : null);
+  if (hasGeminiKey()) return 'gemini';
+  if (deepseekKey()) return 'deepseek';
+  return null;
+}
+
+/** Chat history -> Gemini `contents`. Gemini uses "model" where OpenAI uses "assistant". */
+function toGeminiContents(messages) {
+  const list = (Array.isArray(messages) ? messages : [])
+    .filter((m) => m && String(m.content || '').trim())
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: String(m.content).trim() }],
+    }));
+  // Gemini requires the conversation to start with a user turn.
+  while (list.length && list[0].role === 'model') list.shift();
+  return list;
+}
+
+/** Wrap a text chunk in the OpenAI streaming shape the frontend already parses. */
+function sseChunk(text) {
+  return `data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\n`;
+}
 
 const WASTE_LABELS = {
   paddy_husk: 'Paddy Husk',
@@ -106,12 +144,14 @@ EMOTIONAL INTELLIGENCE:
 
 // ─── GET /api/price-negotiation/agro-guide-status ───────────────────────────
 router.get('/agro-guide-status', (_req, res) => {
-  const key = process.env.DEEPSEEK_API_KEY ? String(process.env.DEEPSEEK_API_KEY).trim() : '';
-  const configured = key.length >= 10;
+  const provider = resolveProvider();
   res.json({
     ok: true,
-    configured,
-    message: configured ? 'AgroGuide is ready' : 'Add DEEPSEEK_API_KEY to server/.env and restart the server',
+    configured: Boolean(provider),
+    provider,
+    message: provider
+      ? `AgroGuide is ready (${provider})`
+      : 'Add GEMINI_API_KEY (or DEEPSEEK_API_KEY) to server/.env and restart the server',
   });
 });
 
@@ -124,7 +164,11 @@ router.get('/market-price', async (req, res) => {
   try {
     const tavilyKey = process.env.TAVILY_API_KEY;
     if (!tavilyKey) {
-      return res.json(getFallbackPrice(key));
+      // No web search configured — ask Gemini for a grounded estimate instead of
+      // returning the static table, so the quoted price still reflects the crop
+      // and the city rather than a single hardcoded number.
+      const geminiPrice = await estimatePriceWithGemini(key, location);
+      return res.json(geminiPrice || getFallbackPrice(key));
     }
     const query = `${(key || '').replace(/_/g, ' ')} crop waste price per kg ${location} India ${new Date().toLocaleDateString('en-IN', { month: 'long', year: 'numeric' })} APMC market rate`;
     const tavilyRes = await fetch('https://api.tavily.com/search', {
@@ -157,10 +201,10 @@ router.post('/chat', async (req, res) => {
   if (mode === 'agro_guide') {
     const fallbackReply = "I'm having trouble connecting. Please try again. 🙏";
     try {
-      const deepseekKey = process.env.DEEPSEEK_API_KEY ? String(process.env.DEEPSEEK_API_KEY).trim() : '';
-      if (!deepseekKey || deepseekKey.length < 10) {
-        const msg = "AgroGuide is not configured. Add DEEPSEEK_API_KEY to server/.env and restart the server.";
-        console.warn('AgroGuide: DEEPSEEK_API_KEY missing or too short in server/.env');
+      const provider = resolveProvider();
+      if (!provider) {
+        const msg = 'AgroGuide is not configured. Add GEMINI_API_KEY to server/.env and restart the server.';
+        console.warn('AgroGuide: no GEMINI_API_KEY or DEEPSEEK_API_KEY in server/.env');
         return res.status(502).json({ error: 'AI service not configured', reply: msg });
       }
       const lang = selectedLanguage && selectedLanguage.code
@@ -180,7 +224,7 @@ router.post('/chat', async (req, res) => {
         `Today: ${new Date().toLocaleDateString('en-IN', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}.`,
       ].filter(Boolean).join('\n\n');
       const chatMessages = Array.isArray(messages) ? messages.slice(-12) : [];
-      // Ensure at least one user message for DeepSeek (required)
+      // Ensure at least one user message (required by both providers)
       const apiMessages = [
         { role: 'system', content: systemContent },
         ...chatMessages.map((m) => ({
@@ -192,6 +236,28 @@ router.post('/chat', async (req, res) => {
       if (!hasUser) {
         return res.status(400).json({ error: 'No user message', reply: 'Please send a message to get a response.' });
       }
+
+      if (provider === 'gemini') {
+        const out = await geminiGenerate({
+          contents: toGeminiContents(chatMessages),
+          systemInstruction: systemContent,
+          temperature: 0.5,
+          maxOutputTokens: 2048,
+          timeoutMs: 60000,
+        });
+        if (!out.ok) {
+          console.error('AgroGuide Gemini error:', out.error);
+          const userMsg = /quota|RESOURCE_EXHAUSTED|429/i.test(out.error || '')
+            ? 'Too many requests. Please try again in a moment.'
+            : (/API key|UNAUTHENTICATED|API_KEY_INVALID/i.test(out.error || '')
+              ? 'Invalid API key. Check GEMINI_API_KEY in server/.env.'
+              : fallbackReply);
+          return res.status(502).json({ error: 'AI unavailable', reply: userMsg });
+        }
+        return res.json({ reply: out.text, provider: 'gemini', model: out.model });
+      }
+
+      const dsKey = deepseekKey();
       const apiBody = {
         model: 'deepseek-chat',
         messages: apiMessages,
@@ -201,7 +267,7 @@ router.post('/chat', async (req, res) => {
       };
       const deepseekRes = await fetch('https://api.deepseek.com/v1/chat/completions', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${deepseekKey}` },
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${dsKey}` },
         body: JSON.stringify(apiBody),
       });
       const bodyText = await deepseekRes.text();
@@ -285,12 +351,62 @@ router.post('/chat', async (req, res) => {
       selectedLanguage: lang,
     });
 
-    const deepseekKey = process.env.DEEPSEEK_API_KEY;
-    if (!deepseekKey) {
-      return res.status(502).json({ error: 'AI service not configured', details: 'DEEPSEEK_API_KEY missing' });
+    const provider = resolveProvider();
+    if (!provider) {
+      return res.status(502).json({
+        error: 'AI service not configured',
+        details: 'Set GEMINI_API_KEY (or DEEPSEEK_API_KEY) in server/.env and restart the server',
+      });
     }
 
     const chatMessages = Array.isArray(messages) ? messages : [];
+
+    // ── Gemini streaming path ───────────────────────────────────────────────
+    // Emitted in the OpenAI SSE shape so the existing frontend parser (which
+    // reads choices[0].delta.content and "[DONE]") needs no changes.
+    if (provider === 'gemini') {
+      const contents = toGeminiContents(chatMessages);
+      if (!contents.length) {
+        return res.status(400).json({ error: 'No user message' });
+      }
+
+      res.setHeader('Content-Type', 'text/event-stream');
+      res.setHeader('Cache-Control', 'no-cache');
+      res.setHeader('Connection', 'keep-alive');
+      res.setHeader('X-Accel-Buffering', 'no');
+      if (res.flushHeaders) res.flushHeaders();
+
+      let wroteAnything = false;
+      const out = await geminiStream({
+        contents,
+        systemInstruction: enrichedSystem,
+        temperature: 0.7,
+        maxOutputTokens: 2048,
+        timeoutMs: 120000,
+        onToken: (piece) => {
+          wroteAnything = true;
+          try {
+            res.write(sseChunk(piece));
+            if (typeof res.flush === 'function') res.flush();
+          } catch (e) {
+            console.warn('SSE write error:', e?.message);
+          }
+        },
+      });
+
+      if (!out.ok && !wroteAnything) {
+        console.error('Gemini negotiation error:', out.error);
+        const friendly = /quota|RESOURCE_EXHAUSTED|429/i.test(out.error || '')
+          ? 'The AI is busy right now. Please try again in a moment.'
+          : 'The AI negotiator is unavailable right now. Please try again.';
+        res.write(sseChunk(friendly));
+      }
+      res.write('data: [DONE]\n\n');
+      return res.end();
+    }
+
+    // ── DeepSeek streaming path ─────────────────────────────────────────────
+    const dsKey = deepseekKey();
     const apiBody = {
       model: 'deepseek-chat',
       messages: [
@@ -306,7 +422,7 @@ router.post('/chat', async (req, res) => {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
-        Authorization: `Bearer ${deepseekKey}`,
+        Authorization: `Bearer ${dsKey}`,
       },
       body: JSON.stringify(apiBody),
     });
@@ -370,6 +486,93 @@ router.post('/chat', async (req, res) => {
 });
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
+
+const PRICE_SCHEMA = {
+  type: 'OBJECT',
+  properties: {
+    current: { type: 'NUMBER', description: 'Most likely current price in INR per kg' },
+    min: { type: 'NUMBER' },
+    max: { type: 'NUMBER' },
+    trend: { type: 'STRING', enum: ['rising', 'falling', 'stable'] },
+    rationale: { type: 'STRING' },
+  },
+  required: ['current', 'min', 'max', 'trend', 'rationale'],
+};
+
+/**
+ * Gemini price estimate, used when Tavily search is not configured.
+ *
+ * The model is anchored to the same reference band the negotiator prompt uses,
+ * and the result is clamped to it. Without that the quoted "live" price can
+ * drift well outside the band the AI negotiator then argues from, so the header
+ * price and the chat advice contradict each other.
+ */
+async function estimatePriceWithGemini(wasteType, city) {
+  if (!hasGeminiKey()) return null;
+  const label = WASTE_LABELS[wasteType] || String(wasteType).replace(/_/g, ' ');
+  const today = new Date().toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric' });
+  const reference = getFallbackPrice(wasteType);
+
+  const out = await geminiGenerate({
+    parts: [textPart(
+      `Estimate the current farm-gate market price of ${label} (agricultural crop waste) `
+      + `in ${city}, India, as of ${today}.\n\n`
+      + `AgroScope's reference trading band for this crop is ₹${reference.min}-₹${reference.max}/kg, `
+      + `with ₹${reference.current}/kg as the typical mid-market rate. Treat that band as your anchor: `
+      + 'stay within it unless there is a strong seasonal or regional reason to sit at one edge, and '
+      + 'never move more than 25% outside it.\n\n'
+      + 'Give INR per kilogram. Account for the seasonal demand cycle, regional variation, and '
+      + 'industrial demand (biomass fuel, board and briquette manufacturing). min and max should '
+      + 'bracket the normal trading range and current is your single best estimate. '
+      + 'In rationale, state the main price driver in one sentence.',
+    )],
+    schema: PRICE_SCHEMA,
+    temperature: 0.2,
+    maxOutputTokens: 2048,
+    timeoutMs: 30000,
+    maxRetries: 1,
+  });
+
+  if (!out.ok) {
+    console.warn('Gemini market-price estimate failed:', out.error);
+    return null;
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(out.text);
+  } catch {
+    return null;
+  }
+
+  let current = Number(parsed.current);
+  if (!Number.isFinite(current) || current <= 0) return null;
+
+  // Clamp to 25% outside the reference band so the quoted price stays coherent
+  // with the negotiator's own price table.
+  const floor = Math.max(0.3, reference.min * 0.75);
+  const ceiling = Math.min(15, reference.max * 1.25);
+  const clamped = Math.min(ceiling, Math.max(floor, current));
+  const wasClamped = Math.abs(clamped - current) > 0.001;
+  current = clamped;
+
+  const min = Number(parsed.min);
+  const max = Number(parsed.max);
+  return {
+    current: Math.round(current * 100) / 100,
+    min: Number.isFinite(min) && min >= floor && min <= current
+      ? Math.round(min * 100) / 100
+      : reference.min,
+    max: Number.isFinite(max) && max <= ceiling && max >= current
+      ? Math.round(max * 100) / 100
+      : reference.max,
+    trend: ['rising', 'falling', 'stable'].includes(parsed.trend) ? parsed.trend : 'stable',
+    source: 'gemini',
+    rationale: String(parsed.rationale || '').slice(0, 300),
+    ...(wasClamped ? { adjustedToBand: true } : {}),
+  };
+}
+
 function parsePriceFromTavily(tavilyData, wasteType) {
   const fallback = getFallbackPrice(wasteType);
   const answer = tavilyData?.answer || '';

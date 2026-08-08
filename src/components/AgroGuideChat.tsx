@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { Link } from "react-router-dom";
 import { motion } from "framer-motion";
-import { Send, Loader2, Volume2, Square, RotateCcw, ExternalLink } from "lucide-react";
+import { Send, Loader2, Volume2, Square, RotateCcw, ExternalLink, Zap, Mic } from "lucide-react";
 import LanguageSelector, { getDefaultLanguage } from "@/components/LanguageSelector";
 import VoiceInputButton from "@/components/VoiceInputButton";
 import { useTextToSpeech } from "@/hooks/useTextToSpeech";
@@ -9,6 +9,9 @@ import { useAgroGuideContext } from "@/hooks/useAgroGuideContext";
 import { getBalanceWallet, getWallet } from "@/lib/api";
 import { getAgroGuideResponse, getAgroGuideStatus, getAgroGuideUserContext, type AgroGuideMessage } from "@/services/agroGuideService";
 import type { Language } from "@/lib/languages";
+import AutopilotPanel from "@/components/AutopilotPanel";
+import { useAutopilotRunner, type Msg } from "@/lib/autopilot/useAutopilotRunner";
+import { useAutopilotContext, describeContextForChat } from "@/lib/autopilot/context";
 
 /** Known app routes to turn into clickable links in AgroGuide replies (longer first for matching). */
 const AGROGUIDE_ROUTES = [
@@ -21,6 +24,7 @@ const AGROGUIDE_ROUTES = [
 
 const LANG_STORAGE_KEY = "agroscope_agroguide_lang";
 const AUTO_SPEAK_KEY = "agroscope_agroguide_autospeak";
+const AUTOPILOT_KEY = "agroscope_agroguide_autopilot";
 
 /** Regex to find app route paths in text (for linkification). */
 const ROUTE_REGEX = new RegExp(
@@ -110,8 +114,58 @@ export default function AgroGuideChat({
 
   const [connectionWarning, setConnectionWarning] = useState<string | null>(null);
 
+  const [autopilotOn, setAutopilotOn] = useState(() => {
+    try {
+      return sessionStorage.getItem(AUTOPILOT_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+
   const chatEndRef = useRef<HTMLDivElement>(null);
   const { speak, stop, isSpeaking } = useTextToSpeech();
+
+  /* Autopilot: the background runner plus the live context both it and the
+     chatbot read from, so the two never disagree about where the user is. */
+  const autopilot = useAutopilotRunner();
+  const autopilotContext = useAutopilotContext();
+
+  /* Refs let the single composer reach the autopilot path without a circular
+     useCallback dependency, and let the recognizer callbacks read live values. */
+  const autopilotOnRef = useRef(autopilotOn);
+  autopilotOnRef.current = autopilotOn;
+  const pendingConfirmRef = useRef(autopilot.pendingConfirm);
+  pendingConfirmRef.current = autopilot.pendingConfirm;
+  const runAutopilotTurnRef = useRef<(text: string) => Promise<void>>(async () => {});
+
+  /* Real mic state, reported by VoiceInputButton — the pill must never claim to
+     be listening when it isn't. `micStartSignal` lets the pill resume it. */
+  const [micState, setMicState] = useState<{ listening: boolean; error: string | null }>({
+    listening: false,
+    error: null,
+  });
+  const [micStartSignal, setMicStartSignal] = useState(0);
+  const handleMicStatusChange = useCallback(
+    (s: { listening: boolean; error: string | null }) => {
+      setMicState((prev) =>
+        prev.listening === s.listening && prev.error === s.error ? prev : s
+      );
+    },
+    []
+  );
+
+  const handleAutopilotToggle = useCallback(
+    (next: boolean) => {
+      setAutopilotOn(next);
+      try {
+        sessionStorage.setItem(AUTOPILOT_KEY, next ? "true" : "false");
+      } catch {
+        /* ignore */
+      }
+      if (!next) autopilot.stop();
+    },
+    [autopilot]
+  );
 
   useEffect(() => {
     chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
@@ -153,10 +207,22 @@ export default function AgroGuideChat({
     return () => window.removeEventListener("openAgroGuide", handler);
   }, []);
 
+  /**
+   * Composer entry point for BOTH modes — there is only ONE chat and one input.
+   * Autopilot OFF branches straight into the existing chat path, unchanged.
+   * Autopilot ON runs the utterance through the Autopilot runner instead
+   * (build context → agent → plan → run/confirm/ask).
+   */
   const sendMessage = useCallback(
     async (text: string) => {
       const trimmed = text.trim();
       if (!trimmed || isLoading) return;
+
+      if (autopilotOnRef.current) {
+        void runAutopilotTurnRef.current(trimmed);
+        return;
+      }
+
       const userMsg: AgroGuideMessage = {
         id: `u-${Date.now()}`,
         role: "user",
@@ -188,13 +254,20 @@ export default function AgroGuideChat({
           totalWithdrawn: balanceData?.wallet?.totalWithdrawn,
         };
         const userContext = await getAgroGuideUserContext(injected);
+        // Fold Autopilot's live context into the page context on EVERY turn so
+        // the assistant always knows the current route, the actions it can
+        // reach, and what Autopilot just did.
+        const livePageContext = `${context}\n\n${describeContextForChat(
+          autopilotContext,
+          autopilot.log
+        )}`;
         const reply = await getAgroGuideResponse(
           trimmed,
           history,
           selectedLanguage.code,
           selectedLanguage.name,
           selectedLanguage.native,
-          context,
+          livePageContext,
           userContext
         );
         setMessages((prev) =>
@@ -213,7 +286,78 @@ export default function AgroGuideChat({
         if (chatEndRef.current) chatEndRef.current.scrollIntoView({ behavior: "smooth" });
       }
     },
-    [isLoading, messages, context, selectedLanguage, autoSpeak, speak]
+    [isLoading, messages, context, selectedLanguage, autoSpeak, speak, autopilotContext, autopilot.log]
+  );
+
+  /**
+   * The Autopilot branch of the composer. The utterance and Autopilot's spoken
+   * reply land in the SAME transcript as normal chat, so there is one continuous
+   * conversation and the assistant can refer back to what Autopilot did.
+   */
+  const runAutopilotTurn = useCallback(
+    async (goal: string) => {
+      if (isLoading) return;
+      const userMsg: AgroGuideMessage = {
+        id: `u-${Date.now()}`,
+        role: "user",
+        content: goal,
+        timestamp: Date.now(),
+      };
+      const assistantId = `a-${Date.now() + 1}`;
+      setMessages((prev) => [
+        ...prev,
+        userMsg,
+        { id: assistantId, role: "assistant", content: "", timestamp: Date.now() },
+      ]);
+      setShowChips(false);
+      setIsLoading(true);
+      try {
+        const history: Msg[] = messages
+          .filter((m) => m.content.trim())
+          .map((m) => ({ role: m.role, content: m.content }));
+        const { say } = await autopilot.runTurn(goal, history);
+        const reply = say || "Done.";
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, content: reply } : m))
+        );
+        if (autoSpeak) speak(reply, selectedLanguage.code);
+      } catch (err) {
+        const message = err instanceof Error ? err.message : "Autopilot could not complete that.";
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantId ? { ...m, content: message } : m))
+        );
+      } finally {
+        setIsLoading(false);
+      }
+    },
+    [isLoading, messages, autopilot, autoSpeak, speak, selectedLanguage.code]
+  );
+  runAutopilotTurnRef.current = runAutopilotTurn;
+
+  /**
+   * Voice path. A finished utterance auto-submits through the same composer, so
+   * with Autopilot ON the user can just speak and it acts. While a read-back
+   * confirm is pending, "yes"/"no" answers it by voice instead of starting a
+   * new turn.
+   */
+  const handleVoiceSend = useCallback(
+    (text: string) => {
+      const trimmed = text.trim();
+      if (!trimmed || isLoading) return;
+      setInputText("");
+      if (autopilotOnRef.current && pendingConfirmRef.current) {
+        if (/^(yes|yeah|yep|confirm|go ahead|proceed|do it|ok(ay)?)\b/i.test(trimmed)) {
+          void autopilot.confirm();
+          return;
+        }
+        if (/^(no|nope|cancel|stop|don'?t|abort)\b/i.test(trimmed)) {
+          autopilot.cancelConfirm();
+          return;
+        }
+      }
+      sendMessage(trimmed);
+    },
+    [isLoading, autopilot, sendMessage]
   );
 
   const handleNewChat = () => {
@@ -253,22 +397,104 @@ export default function AgroGuideChat({
     setInputText((prev) => (text ? text : prev));
   }, []);
 
-  const handleVoiceSend = useCallback((text: string) => {
-    const trimmed = text.trim();
-    if (trimmed && !isLoading) {
-      setInputText("");
-      sendMessage(trimmed);
-    }
-  }, [isLoading, sendMessage]);
+
+  const lastActivity = autopilot.log.length
+    ? autopilot.log[autopilot.log.length - 1].detail
+    : null;
 
   return (
-    <motion.div
-      className="fixed bottom-0 left-0 z-[9998] flex h-[85vh] w-full max-w-[100vw] flex-col overflow-hidden rounded-t-2xl border border-gray-200 shadow-2xl sm:bottom-[90px] sm:left-6 sm:h-[560px] sm:w-[380px] sm:max-w-[380px] sm:rounded-2xl"
-      style={{ background: "#ffffff" }}
-      initial={{ opacity: 0, y: 20 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ duration: 0.25 }}
-    >
+    <>
+      {/* Autopilot keeps running with the panel closed — this pill is the only
+          control surface left, so it must show state and gate confirmations. */}
+      {!isOpen && autopilotOn && (
+        <div className="fixed bottom-[76px] right-5 z-[9997] w-[min(340px,calc(100vw-2.5rem))] rounded-xl border border-emerald-200 bg-white p-3 shadow-2xl">
+          <div className="flex items-center gap-2">
+            <Zap className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden />
+            <span className="text-xs font-semibold uppercase tracking-wide text-gray-800">
+              Autopilot
+            </span>
+            <span
+              className="rounded-full px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wide"
+              style={{
+                background: autopilot.status === "blocked" ? "rgba(239,68,68,0.12)" : "rgba(34,197,94,0.15)",
+                color: autopilot.status === "blocked" ? "#b91c1c" : "#15803d",
+              }}
+            >
+              {autopilot.status}
+            </span>
+            <button
+              type="button"
+              onClick={() => handleAutopilotToggle(false)}
+              className="ml-auto rounded p-1 text-gray-400 hover:bg-gray-100 hover:text-gray-700"
+              aria-label="Turn Autopilot off"
+            >
+              <span className="text-sm leading-none">×</span>
+            </button>
+          </div>
+
+          <div className="mt-1 flex items-start gap-2">
+            <button
+              type="button"
+              onClick={() => setMicStartSignal((n) => n + 1)}
+              title={micState.listening ? "Listening" : "Tap to resume listening"}
+              aria-label={micState.listening ? "Listening" : "Resume listening"}
+              className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-full transition-colors ${
+                micState.listening
+                  ? "animate-pulse bg-red-50 text-red-500"
+                  : "bg-gray-100 text-gray-400 hover:text-emerald-600"
+              }`}
+            >
+              <Mic className="h-3.5 w-3.5" />
+            </button>
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-[11px] font-medium text-gray-700">
+                {isLoading
+                  ? "Working on it…"
+                  : autopilot.pendingConfirm
+                    ? "Awaiting your confirmation"
+                    : micState.error
+                      ? micState.error
+                      : micState.listening
+                        ? "Listening — say a command"
+                        : "Mic off — tap to listen, or open the chat to type"}
+              </p>
+              {lastActivity && (
+                <p className="truncate text-[11px] text-gray-500">{lastActivity}</p>
+              )}
+            </div>
+          </div>
+
+          {autopilot.pendingConfirm && (
+            <div className="mt-2 rounded-lg border border-yellow-300 bg-yellow-50 p-2">
+              <p className="text-[11px] text-gray-800">{autopilot.pendingConfirm.summary}</p>
+              <div className="mt-1.5 flex gap-1.5">
+                <button
+                  type="button"
+                  onClick={autopilot.confirm}
+                  className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-emerald-700"
+                >
+                  Confirm
+                </button>
+                <button
+                  type="button"
+                  onClick={autopilot.cancelConfirm}
+                  className="rounded-md border border-gray-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-gray-700 hover:bg-gray-50"
+                >
+                  Cancel
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      <motion.div
+        className="fixed bottom-0 left-0 z-[9998] flex h-[85vh] w-full max-w-[100vw] flex-col overflow-hidden rounded-t-2xl border border-gray-200 shadow-2xl sm:bottom-[90px] sm:left-6 sm:h-[560px] sm:w-[380px] sm:max-w-[380px] sm:rounded-2xl"
+        style={{ background: "#ffffff", display: isOpen ? undefined : "none" }}
+        initial={{ opacity: 0, y: 20 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.25 }}
+      >
       {/* Header */}
       <div
         className="flex shrink-0 items-center justify-between border-b px-4 py-3"
@@ -342,6 +568,22 @@ export default function AgroGuideChat({
       >
         📍 You are on: {label}
       </div>
+
+      {/* Autopilot — toggle, goal input, status, activity timeline, confirm gate */}
+      <AutopilotPanel
+        enabled={autopilotOn}
+        onToggle={handleAutopilotToggle}
+        status={autopilot.status}
+        log={autopilot.log}
+        pendingConfirm={autopilot.pendingConfirm}
+        busy={isLoading}
+        onConfirm={autopilot.confirm}
+        onCancelConfirm={autopilot.cancelConfirm}
+        onPause={autopilot.pause}
+        onResume={autopilot.resume}
+        onStop={autopilot.stop}
+        onClearLog={autopilot.clearLog}
+      />
 
       {/* Connection warning when backend not configured or unreachable */}
       {connectionWarning && (
@@ -472,7 +714,11 @@ export default function AgroGuideChat({
               if (inputText.trim() && !isLoading) sendMessage(inputText.trim());
             }
           }}
-          placeholder={`Ask in ${selectedLanguage.native}...`}
+          placeholder={
+            autopilotOn
+              ? `Tell Autopilot what to do (${selectedLanguage.native})...`
+              : `Ask in ${selectedLanguage.native}...`
+          }
           className="flex-1 min-w-0 rounded-xl border border-gray-300 bg-gray-50 px-4 py-3 text-sm text-gray-900 placeholder:text-gray-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/50 focus:border-emerald-400"
           disabled={isLoading}
         />
@@ -480,7 +726,9 @@ export default function AgroGuideChat({
           selectedLanguage={selectedLanguage}
           onTranscript={(text) => handleVoiceTranscript(text)}
           onSend={handleVoiceSend}
-          onListeningChange={() => {}}
+          onStatusChange={handleMicStatusChange}
+          continuous={autopilotOn}
+          startSignal={micStartSignal}
           disabled={isLoading}
           className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl border border-gray-300 bg-gray-50 text-emerald-600 hover:bg-emerald-50 transition-colors disabled:opacity-50"
         />
@@ -494,9 +742,10 @@ export default function AgroGuideChat({
             <Loader2 className="h-5 w-5 animate-spin" />
           ) : (
             <Send className="h-5 w-5" />
-          )}
-        </button>
-      </div>
-    </motion.div>
+            )}
+          </button>
+        </div>
+      </motion.div>
+    </>
   );
 }

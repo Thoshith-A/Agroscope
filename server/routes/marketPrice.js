@@ -5,7 +5,11 @@
  */
 import express from 'express';
 import * as marketPriceService from '../services/marketPriceService.js';
-import { getLiveMarketPrice, getLiveMarketPriceFallback } from '../services/liveMarketPrice.js';
+import {
+  getLiveMarketPrice,
+  getLiveMarketPriceFallback,
+  getLiveMarketPricesBulk,
+} from '../services/liveMarketPrice.js';
 import { getLiveMarketForecast } from '../services/liveMarketForecast.js';
 import { getSellNowHold } from '../services/liveSellNowHold.js';
 import { asyncHandler } from '../utils/errorHandler.js';
@@ -21,8 +25,11 @@ router.get('/live', async (req, res) => {
   const wasteType = (req.query.wasteType && String(req.query.wasteType).trim()) || 'paddy_husk';
   const city = (req.query.city && String(req.query.city).trim()) || 'Chennai';
   const quantityTons = Math.max(0, Number(req.query.quantityTons) || 1);
+  // wait=1 blocks until a fresh price is fetched. Default is non-blocking: a
+  // cached or reference price comes back at once and the client polls.
+  const waitForFresh = req.query.wait === '1' || req.query.wait === 'true';
   try {
-    const data = await getLiveMarketPrice(wasteType, city, quantityTons);
+    const data = await getLiveMarketPrice(wasteType, city, quantityTons, { waitForFresh });
     return res.status(200).json(data);
   } catch (err) {
     console.warn('GET /api/market-price/live error:', err?.message || err);
@@ -42,6 +49,43 @@ router.get('/live', async (req, res) => {
         totalLotValue: quantityTons * 2000,
       });
     }
+  }
+});
+
+/**
+ * GET /api/market-price/live-bulk?wasteTypes=a,b,c&city=&quantityTons=
+ *
+ * One request for the whole Live Prices grid. Answers immediately from cache;
+ * crops that are not cached yet come back with pending:true and are fetched in
+ * the background, so the page renders at once instead of opening one request
+ * per crop. Poll again while pendingCount > 0.
+ */
+router.get('/live-bulk', async (req, res) => {
+  const raw = String(req.query.wasteTypes || '').trim();
+  const wasteTypes = raw ? raw.split(',').map((s) => s.trim()).filter(Boolean) : [];
+  const city = (req.query.city && String(req.query.city).trim()) || 'Chennai';
+  const quantityTons = Math.max(0, Number(req.query.quantityTons) || 1);
+
+  if (!wasteTypes.length) {
+    return res.status(200).json({ city, prices: [], pendingCount: 0 });
+  }
+  if (wasteTypes.length > 100) {
+    return res.status(400).json({ error: 'Too many wasteTypes (max 100)' });
+  }
+
+  const forceRefresh = req.query.refresh === '1' || req.query.refresh === 'true';
+  try {
+    const data = await getLiveMarketPricesBulk(wasteTypes, city, quantityTons, { forceRefresh });
+    return res.status(200).json(data);
+  } catch (err) {
+    console.warn('GET /api/market-price/live-bulk error:', err?.message || err);
+    const prices = wasteTypes.map((wasteType) => ({
+      wasteType,
+      ...getLiveMarketPriceFallback(wasteType, city, quantityTons),
+      cached: false,
+      pending: false,
+    }));
+    return res.status(200).json({ city, prices, pendingCount: 0 });
   }
 });
 

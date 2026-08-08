@@ -17,15 +17,24 @@ function toClientMessage(rawMessage) {
   if (/has not been used|is disabled|vision.googleapis.com/i.test(msg)) {
     return 'Google Vision API is not enabled for this project. Enable Vision API in Google Cloud Console, then retry.';
   }
-  if (/GOOGLE_VISION_API_KEY|GOOGLE_APPLICATION_CREDENTIALS|GEMINI_API_KEY/i.test(msg)) {
-    return 'Set GEMINI_API_KEY (same as weight estimation) or GOOGLE_VISION_API_KEY in server/.env, then retry.';
+  if (/GEMINI_API_KEY is not set|GOOGLE_VISION_API_KEY|GOOGLE_APPLICATION_CREDENTIALS/i.test(msg)) {
+    return 'Set GEMINI_API_KEY in server/.env and restart the server, then retry.';
+  }
+  if (/API key not valid|API_KEY_INVALID|401|UNAUTHENTICATED/i.test(msg)) {
+    return 'The Gemini API key was rejected. Check GEMINI_API_KEY in server/.env.';
+  }
+  if (/quota|RESOURCE_EXHAUSTED|429/i.test(msg)) {
+    return 'Gemini quota reached. Please wait a moment and try again.';
+  }
+  if (/timed out|timeout/i.test(msg)) {
+    return 'Detection timed out. Please try again with a smaller or clearer photo.';
   }
   return msg || 'Crop detection failed';
 }
 
 router.post('/detect-crop', async (req, res) => {
   try {
-    const { imageBase64, filenameHint } = req.body || {};
+    const { imageBase64, filenameHint, mimeType } = req.body || {};
 
     if (!imageBase64 || typeof imageBase64 !== 'string') {
       return res.status(400).json({
@@ -34,7 +43,12 @@ router.post('/detect-crop', async (req, res) => {
       });
     }
 
-    const result = await detectCropFromBase64(imageBase64, filenameHint || null);
+    // Accept a full data URL as well as bare base64.
+    const dataUrlMatch = imageBase64.match(/^data:([^;,]+);base64,(.*)$/s);
+    const cleanBase64 = dataUrlMatch ? dataUrlMatch[2] : imageBase64;
+    const detectedMime = dataUrlMatch ? dataUrlMatch[1] : (mimeType || 'image/jpeg');
+
+    const result = await detectCropFromBase64(cleanBase64, filenameHint || null, detectedMime);
 
     if (!result.cropType) {
       return res.json({
@@ -49,6 +63,9 @@ router.post('/detect-crop', async (req, res) => {
       success: true,
       cropType: result.cropType,
       labels: result.labels,
+      confidence: result.confidence ?? null,
+      source: result.source || null,
+      isAgriculturalWaste: result.isAgriculturalWaste !== false,
     });
   } catch (error) {
     const raw = error?.message || 'Vision detection failed';

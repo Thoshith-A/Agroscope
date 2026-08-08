@@ -1,4 +1,4 @@
-import { ReactNode, useEffect, useRef, useState } from "react";
+import { ReactNode, useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
@@ -33,6 +33,7 @@ import {
   Thermometer,
   Upload,
   ExternalLink,
+  RefreshCw,
 } from "lucide-react";
 import { useToast } from "@/hooks/use-toast";
 import { useTranslation } from "@/context/TranslationContext";
@@ -43,6 +44,8 @@ import { CROP_WASTE_CONFIG } from "@/lib/cropIcons";
 import { IconBox } from "@/components/ui/IconBox";
 import { WasteTypeSearchSelect } from "@/components/WasteTypeSearchSelect";
 import { useLivePrice } from "@/hooks/useLivePrice";
+import { getCityFromDevice } from "@/lib/geolocation";
+import type { LocationStatus } from "@/lib/geolocation";
 
 function wasteTypeLabelToKey(label: string): string {
   const entry = Object.entries(CROP_WASTE_CONFIG).find(([, c]) => c.label === label);
@@ -217,7 +220,8 @@ const StartupInput = () => {
   const wasteTypeKey = wasteTypeLabelToKey(wasteType);
   const cityForLive = (location && location.trim()) || nearestHub;
   const quantityTonsNum = (() => { const q = parseFloat(quantity); return Number.isFinite(q) && q > 0 ? q : 1; })();
-  const { data: livePriceData, loading: livePriceLoading, error: livePriceError } = useLivePrice(wasteTypeKey, cityForLive, quantityTonsNum);
+  const { data: livePriceData, loading: livePriceLoading, error: livePriceError, refetch: refetchLivePrice } = useLivePrice(wasteTypeKey, cityForLive, quantityTonsNum);
+  const [locationStatus, setLocationStatus] = useState<LocationStatus>("idle");
 
   const userRole = (() => {
     try {
@@ -370,6 +374,23 @@ const StartupInput = () => {
   };
 
   const { toast } = useToast();
+
+  /* "Use my location" — the same device-GPS + reverse-geocode path the Live Crop
+     Prices page uses, so both screens resolve the same city for the same user.
+     Setting `location` re-keys useLivePrice, so the price refetches on its own. */
+  const useMyLocation = useCallback(async () => {
+    setLocationStatus("getting");
+    const { city: resolved, error } = await getCityFromDevice();
+    setLocation(resolved);
+    setNearestHub((prev) => prev || resolved);
+    setLocationStatus(error ? "error" : "done");
+    toast(
+      error
+        ? { title: "Location", description: error }
+        : { title: "Location set", description: `Showing live prices for ${resolved}.` },
+    );
+  }, [toast]);
+
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (isStartup) {
@@ -741,27 +762,76 @@ const StartupInput = () => {
                       ?
                     </button>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2 text-xs min-h-[1.5rem]" aria-live="polite">
-                    {livePriceLoading && (
-                      <span className="text-muted-foreground flex items-center gap-1">
-                        <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
-                        Loading live price…
-                      </span>
-                    )}
-                    {!livePriceLoading && livePriceError && (
-                      <span className="text-muted-foreground">Live price unavailable</span>
-                    )}
-                    {!livePriceLoading && !livePriceError && livePriceData != null && typeof livePriceData.pricePerKg === 'number' && (
-                      <>
-                        <span className="font-semibold text-green-600 dark:text-green-400">
-                          Live market price: ₹{Number(livePriceData.pricePerKg).toFixed(2)}/kg
+                  <div className="space-y-1.5" aria-live="polite">
+                    <div className="flex flex-wrap items-center gap-2 text-xs min-h-[1.5rem]">
+                      {livePriceLoading && (
+                        <span className="text-muted-foreground flex items-center gap-1">
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                          Loading live price for {wasteType} in {cityForLive}…
                         </span>
-                        <span className="text-muted-foreground">· DeepSeek + Tavily</span>
-                      </>
-                    )}
-                    {!livePriceLoading && !livePriceError && (livePriceData == null || typeof livePriceData.pricePerKg !== 'number') && (
-                      <span className="text-muted-foreground">Set TAVILY_API_KEY & DEEPSEEK_API_KEY for live rates</span>
-                    )}
+                      )}
+                      {!livePriceLoading && livePriceError && (
+                        <span className="text-muted-foreground">Live price unavailable</span>
+                      )}
+                      {!livePriceLoading && !livePriceError && livePriceData != null && typeof livePriceData.pricePerKg === 'number' && (
+                        <>
+                          <span className="font-semibold text-green-600 dark:text-green-400">
+                            {wasteType} in {cityForLive}: ₹{Number(livePriceData.pricePerKg).toFixed(2)}/kg
+                          </span>
+                          {livePriceData.priceRange && (
+                            <span className="text-muted-foreground">
+                              (₹{Number(livePriceData.priceRange.min).toFixed(2)}–₹{Number(livePriceData.priceRange.max).toFixed(2)})
+                            </span>
+                          )}
+                          <span
+                            className={
+                              livePriceData.isLive
+                                ? "rounded-full bg-green-500/15 px-2 py-0.5 text-[10px] font-semibold text-green-700 dark:text-green-400"
+                                : "rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-semibold text-amber-700 dark:text-amber-400"
+                            }
+                          >
+                            {livePriceData.isLive ? "LIVE" : "ESTIMATE"}
+                          </span>
+                        </>
+                      )}
+                      {!livePriceLoading && !livePriceError && (livePriceData == null || typeof livePriceData.pricePerKg !== 'number') && (
+                        <span className="text-muted-foreground">Set TAVILY_API_KEY in server/.env for live rates</span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        onClick={useMyLocation}
+                        disabled={locationStatus === "getting"}
+                        className="h-7 gap-1.5 text-xs"
+                      >
+                        {locationStatus === "getting" ? (
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden />
+                        ) : (
+                          <MapPin className="h-3 w-3" aria-hidden />
+                        )}
+                        {locationStatus === "getting" ? "Locating…" : "Use my location"}
+                      </Button>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        onClick={() => refetchLivePrice()}
+                        disabled={livePriceLoading}
+                        className="h-7 gap-1.5 text-xs text-muted-foreground"
+                      >
+                        <RefreshCw className={`h-3 w-3 ${livePriceLoading ? "animate-spin" : ""}`} aria-hidden />
+                        Refresh
+                      </Button>
+                      {livePriceData?.source && (
+                        <span className="text-[10px] text-muted-foreground truncate max-w-[16rem]" title={livePriceData.evidenceQuote || livePriceData.source}>
+                          {livePriceData.source}
+                        </span>
+                      )}
+                    </div>
                   </div>
                 </div>
                 {(dealBuyerName || dealNote) && (
