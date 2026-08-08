@@ -12,6 +12,8 @@
     "build": "vite build",
     "build:dev": "vite build --mode development",
     "lint": "eslint .",
+    "test": "node scripts/run-tests.mjs",
+    "typecheck:strict": "tsc -p tsconfig.strict.json",
     "preview": "vite preview",
     "start": "node server/server.js",
     "server": "cd server && node server.js",
