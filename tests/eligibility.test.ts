@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
-import { getFarmerCategory, scoreScheme } from "@/lib/eligibility";
-import type { FarmerProfile, Scheme } from "@/types/scheme";
+import {
+  fetchSchemesFromApi,
+  getFarmerCategory,
+  getSchemes,
+  scoreScheme,
+  summarizeMatches,
+} from "@/lib/eligibility";
+import type { FarmerProfile, Scheme, ScoredScheme } from "@/types/scheme";
 import { done, it } from "./harness";
 
 // --- farmer category --------------------------------------------------------
@@ -174,6 +180,66 @@ it("describes an uncapped range without printing Infinity", () => {
 it("formats acres without a trailing .0", () => {
   const result = scoreScheme({ ...BASE_PROFILE, landAcres: 4 }, FULL_SCHEME);
   assert.ok(result.matched.some((m) => m.includes("4 acres") && !m.includes("4.0")));
+});
+
+// --- summary ----------------------------------------------------------------
+
+const PASS: ScoredScheme["match"] = { score: 100, status: "eligible", matched: [], missing: [] };
+
+it("counts each status and totals only eligible benefits", () => {
+  const entries: ScoredScheme[] = [
+    { scheme: { ...OPEN_SCHEME, id: "a", benefitValueINR: 6000 }, match: PASS },
+    { scheme: { ...OPEN_SCHEME, id: "b", benefitValueINR: 45000 }, match: { ...PASS, score: 88 } },
+    {
+      scheme: { ...OPEN_SCHEME, id: "c", benefitValueINR: 20000 },
+      match: { score: 60, status: "possible", matched: [], missing: [] },
+    },
+    {
+      scheme: { ...OPEN_SCHEME, id: "d", benefitValueINR: 99000 },
+      match: { score: 20, status: "not-eligible", matched: [], missing: [] },
+    },
+  ];
+  const summary = summarizeMatches(entries);
+  assert.equal(summary.eligible, 2);
+  assert.equal(summary.possible, 1);
+  assert.equal(summary.notEligible, 1);
+  assert.equal(summary.indicativeTotalINR, 51000);
+});
+
+it("treats a missing benefitValueINR as zero", () => {
+  const noValue: Scheme = { ...OPEN_SCHEME, id: "e", benefitValueINR: undefined };
+  const summary = summarizeMatches([{ scheme: noValue, match: PASS }]);
+  assert.equal(summary.eligible, 1);
+  assert.equal(summary.indicativeTotalINR, 0);
+});
+
+it("returns zeroes for an empty list", () => {
+  const summary = summarizeMatches([]);
+  assert.deepEqual(summary, { eligible: 0, possible: 0, notEligible: 0, indicativeTotalINR: 0 });
+});
+
+// --- adapter ----------------------------------------------------------------
+// `it()` is synchronous, so await first and assert on the settled result.
+// Top-level await is legal here: the runner bundles test files to ESM.
+
+const loadedSchemes = await getSchemes();
+
+it("getSchemes resolves an array from the seed dataset", () => {
+  assert.ok(Array.isArray(loadedSchemes));
+});
+
+let apiError: unknown = null;
+try {
+  await fetchSchemesFromApi();
+} catch (err) {
+  apiError = err;
+}
+
+it("fetchSchemesFromApi fails loudly rather than returning empty", () => {
+  assert.ok(
+    apiError instanceof Error && /not wired up/i.test(apiError.message),
+    `expected a "not wired up" Error, got ${String(apiError)}`
+  );
 });
 
 done();

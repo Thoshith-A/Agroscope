@@ -8,12 +8,14 @@
  * while passing criteria still populate matched[] so the "why didn't I qualify"
  * card stays informative.
  */
+import { SCHEMES } from "@/data/schemes";
 import type {
   FarmerCategory,
   FarmerProfile,
   MatchResult,
   MatchStatus,
   Scheme,
+  ScoredScheme,
 } from "@/types/scheme";
 
 /**
@@ -201,4 +203,66 @@ export function scoreScheme(profile: FarmerProfile, scheme: Scheme): MatchResult
         : "not-eligible";
 
   return { score, status, matched, missing };
+}
+
+export type MatchSummary = {
+  eligible: number;
+  possible: number;
+  notEligible: number;
+  /** Sum of benefitValueINR across ELIGIBLE schemes only. Indicative, not owed. */
+  indicativeTotalINR: number;
+};
+
+/**
+ * Aggregate scored schemes for the summary strip.
+ *
+ * Only "eligible" rows contribute to the total. Including "possible" rows would
+ * inflate the headline figure with schemes the farmer may well not qualify for.
+ */
+export function summarizeMatches(entries: ScoredScheme[]): MatchSummary {
+  const summary: MatchSummary = {
+    eligible: 0,
+    possible: 0,
+    notEligible: 0,
+    indicativeTotalINR: 0,
+  };
+  for (const { scheme, match } of entries) {
+    if (match.status === "eligible") {
+      summary.eligible += 1;
+      summary.indicativeTotalINR += scheme.benefitValueINR ?? 0;
+    } else if (match.status === "possible") {
+      summary.possible += 1;
+    } else {
+      summary.notEligible += 1;
+    }
+  }
+  return summary;
+}
+
+/**
+ * The single data seam for the schemes feature. Components call this and never
+ * import the dataset directly, so the source can change without touching UI.
+ */
+export async function getSchemes(): Promise<Scheme[]> {
+  return SCHEMES;
+}
+
+/**
+ * Live-source stub. Not wired up — see the header of src/data/schemes.ts for the
+ * three-step swap.
+ *
+ * Throws rather than returning [] so a half-finished integration surfaces as a
+ * visible error instead of an empty results page that looks like "no matches".
+ *
+ * JSON note: `landMaxAcres: Infinity` cannot round-trip through JSON. Send null
+ * (or omit) for uncapped schemes and map it back here:
+ *   landMaxAcres: raw.landMaxAcres ?? Infinity
+ */
+export async function fetchSchemesFromApi(): Promise<Scheme[]> {
+  // TODO: replace with a real request, e.g.
+  //   const res = await fetch("/api/schemes");
+  //   if (!res.ok) throw new Error(`Scheme API ${res.status}`);
+  //   const raw: unknown[] = await res.json();
+  //   return raw.map(toScheme); // validate + restore Infinity
+  throw new Error("fetchSchemesFromApi is not wired up yet; getSchemes() serves the seed dataset");
 }
